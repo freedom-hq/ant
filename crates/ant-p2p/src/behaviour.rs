@@ -126,6 +126,7 @@ fn postage_status_view(
         bucket_fill_max: stats.bucket_fill_max,
         remaining_total_chunks: stats.remaining_total,
         worst_case_remaining_chunks: stats.worst_case_remaining,
+        relay: None,
     }
 }
 
@@ -143,13 +144,15 @@ fn batch_view(
         .is_ok_and(|s| s.contains_key(id));
     let bought = state.bought_batches.get(id);
     let propagating = bought.is_some_and(|b| b.propagating(Instant::now()));
-    postage_status_view(
+    let mut view = postage_status_view(
         &issuer.stats(),
         !rejected && !propagating,
         !rejected && propagating,
         state.runtime_registered.get(id).copied(),
         bought.map(|b| b.block),
-    )
+    );
+    view.relay = state.relays.url_for(id);
+    view
 }
 
 /// The `enabled: false` view returned when no batch is registered.
@@ -1443,6 +1446,10 @@ struct SwarmState {
     /// ever pushes with a rejected batch again — the node re-validates
     /// it itself with backoff and clears the mark when peers accept.
     rejected_batches: RejectedBatches,
+    /// Batches whose uploads go through a relay instead of pushsync
+    /// (relay upload mode, issue #345), loaded from the postage
+    /// directory once the upload runtime exists.
+    relays: ant_retrieval::relay_client::RelayRoutes,
     /// Pushes answered at "stored" whose deep-storer hunt is still
     /// running (`ack_when_stored`, issue #212); see
     /// [`MAX_BACKGROUND_HUNTS`].
@@ -1589,6 +1596,7 @@ impl SwarmState {
             push_skip: ant_retrieval::PushSkipCache::new(),
             push_load: ant_retrieval::PushLoadTracker::from_env().map(Arc::new),
             rejected_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            relays: ant_retrieval::relay_client::RelayRoutes::default(),
             background_hunts: Arc::new(Semaphore::new(MAX_BACKGROUND_HUNTS)),
             runtime_registered: HashMap::new(),
             bought_batches: HashMap::new(),
@@ -2933,6 +2941,9 @@ pub async fn run(mut cfg: RunConfig) -> Result<(), RunError> {
     // below). Loop-local rather than read from `cfg` so the late init
     // can replace it without `cfg` being mutable everywhere.
     let mut upload_rt = cfg.upload.clone();
+    if let Some(rt) = &upload_rt {
+        load_relay_routes(&state, rt);
+    }
     // Taken out of `cfg` so the select arm below can hold it `&mut`;
     // dropped to `None` after the single delivery (or on a closed
     // sender) so the arm goes inert instead of busy-polling.
@@ -3229,6 +3240,21 @@ fn publish_settlement(state: &SwarmState) {
     });
 }
 
+/// Read which batches upload through a relay (`<postage dir>/relays.json`,
+/// issue #345). A broken file is logged and leaves every batch on
+/// pushsync.
+fn load_relay_routes(state: &SwarmState, rt: &UploadRuntime) {
+    match state.relays.load(&rt.postage_dir) {
+        Ok(0) => {}
+        Ok(n) => {
+            info!(target: "ant_p2p", batches = n, "relay upload mode: batches bound to relays");
+        }
+        Err(e) => {
+            warn!(target: "ant_p2p", error = %e, "relay routes not loaded; uploads are pushed directly");
+        }
+    }
+}
+
 /// Install the chain-derived inputs once `antd`'s startup Gnosis reads
 /// complete: fill the upload-runtime slot consulted by
 /// `handle_control_command` (`PushChunk`, postage commands) and build
@@ -3244,6 +3270,9 @@ fn apply_late_chain_init(
 ) {
     if upload_rt.is_none() {
         *upload_rt = init.upload;
+        if let Some(rt) = upload_rt.as_ref() {
+            load_relay_routes(state, rt);
+        }
     }
     if state.pushsync_swap.is_some() {
         // A runtime `EnablePushsyncSwap` (FFI first-buy) raced this
@@ -4689,6 +4718,38 @@ fn handle_control_command(
                 None => Vec::new(),
             };
             let _ = ack.send(ControlAck::PostageList(views));
+        }
+        ControlCommand::SetBatchRelay {
+            batch_id,
+            relay,
+            ack,
+        } => {
+            let reply = match upload {
+                None => Err("cannot set a relay: node has no upload runtime".to_string()),
+                Some(rt) => {
+                    let known = match rt.issuers.lock() {
+                        Ok(g) => g.contains_key(&batch_id),
+                        Err(p) => p.into_inner().contains_key(&batch_id),
+                    };
+                    if known {
+                        state.relays.set(batch_id, relay.as_deref())
+                    } else {
+                        Err(format!(
+                            "batch 0x{} is not registered",
+                            hex::encode(batch_id)
+                        ))
+                    }
+                }
+            };
+            let _ = ack.send(match reply {
+                Ok(()) => {
+                    info!(target: "ant_p2p", batch = %hex::encode(batch_id), relay = ?relay, "batch relay set");
+                    ControlAck::Ok {
+                        message: relay.map_or_else(|| "pushed directly".into(), |r| format!("uploads through {r}")),
+                    }
+                }
+                Err(message) => ControlAck::Error { message },
+            });
         }
         ControlCommand::RegisterBatch {
             batch_id,
@@ -6226,6 +6287,70 @@ fn finish_hunt_in_background(
     }
 }
 
+/// The relay the stamp's batch uploads through (issue #345), if any.
+fn relay_for_stamp(
+    state: &SwarmState,
+    stamp: &[u8; ant_postage::STAMP_SIZE],
+) -> Option<Arc<ant_retrieval::relay_client::RelayClient>> {
+    let batch: [u8; 32] = stamp[..32].try_into().expect("stamp batch id");
+    state.relays.client_for(&batch)
+}
+
+/// Relay upload mode (issue #345): keep a local copy, as a direct push
+/// does, then hand the chunk and its stamp to the batch's relay, which
+/// pushes it and pays the network. No pushsync, no peers needed, no SWAP;
+/// the relay's `OK` is the ack. A refusal fails the push (`relay refused
+/// …`, fatal for upload jobs); an unreachable relay too (`relay
+/// unreachable …`, which jobs retry). There is no fallback to a direct
+/// push.
+fn relay_push(
+    state: &SwarmState,
+    relay: Arc<ant_retrieval::relay_client::RelayClient>,
+    address: [u8; 32],
+    wire: Vec<u8>,
+    stamp: [u8; ant_postage::STAMP_SIZE],
+    soc: bool,
+    ack: oneshot::Sender<ControlAck>,
+) {
+    const SOC_HEADER: usize = 32 + 65;
+    let disk_cache = state.disk_cache.clone();
+    let mem_cache = state.chunk_cache.clone();
+    tokio::spawn(async move {
+        let mut local = vec![(address, wire.clone())];
+        // A SOC's wrapped CAC is cached under its own address too, as in
+        // `push_soc_with_stamp`.
+        if soc && wire.len() >= SOC_HEADER + 8 {
+            let inner = &wire[SOC_HEADER..];
+            let span: [u8; 8] = inner[..8].try_into().expect("8-byte span");
+            if let Some(inner_addr) = ant_crypto::bmt::bmt_hash_with_span(&span, &inner[8..]) {
+                local.push((inner_addr, inner.to_vec()));
+            }
+        }
+        for (addr, bytes) in local {
+            if let Some(mem) = &mem_cache {
+                mem.put(addr, bytes.clone());
+            }
+            if let Some(disk) = &disk_cache {
+                if let Err(e) = disk.put(addr, bytes).await {
+                    warn!(target: "ant_p2p", addr = %hex::encode(addr), "failed to cache relayed chunk locally: {e}");
+                }
+            }
+        }
+        let reply = match relay.push(address, &wire, &stamp).await {
+            Ok(()) => ControlAck::ChunkUploaded {
+                reference: format!("0x{}", hex::encode(address)),
+            },
+            Err(e) => {
+                debug!(target: "ant_p2p", addr = %hex::encode(address), relay = %relay.url(), error = %e, "relayed push failed");
+                ControlAck::Error {
+                    message: e.to_string(),
+                }
+            }
+        };
+        let _ = ack.send(reply);
+    });
+}
+
 /// Shared `PushChunk` tail: cache the chunk locally (store-then-push),
 /// then pushsync it with `stamp` and ack. Used by both the local-issuer
 /// and the presigned-stamp paths.
@@ -6241,6 +6366,10 @@ fn push_with_stamp(
     ack_when_stored: bool,
     ack: oneshot::Sender<ControlAck>,
 ) {
+    if let Some(relay) = relay_for_stamp(state, &stamp) {
+        relay_push(state, relay, addr, wire, stamp, false, ack);
+        return;
+    }
     let rejected_batches = state.rejected_batches.clone();
     let background_hunts = state.background_hunts.clone();
     let lag_until = rejection_lag_deadline(state, &stamp);
@@ -6356,6 +6485,10 @@ fn push_soc_with_stamp(
     ack: oneshot::Sender<ControlAck>,
 ) {
     const SOC_HEADER: usize = 32 + 65;
+    if let Some(relay) = relay_for_stamp(state, &stamp) {
+        relay_push(state, relay, address, wire, stamp, true, ack);
+        return;
+    }
     let rejected_batches = state.rejected_batches.clone();
     let background_hunts = state.background_hunts.clone();
     let lag_until = rejection_lag_deadline(state, &stamp);
@@ -15181,6 +15314,164 @@ mod tests {
             issuers[&known].has_stamp(&[3u8; 32]),
             "recorded before release"
         );
+    }
+
+    /// Relay upload mode (issue #345): once a registered batch is bound to
+    /// a relay, a `PushChunk` stamped with it is stamped here as usual and
+    /// handed to the relay with its stamp. No peers are needed (the node
+    /// has none), and the binding is saved and listed.
+    #[tokio::test]
+    async fn a_relay_bound_batch_uploads_through_the_relay() {
+        use ant_retrieval::chunk_stream_pb as pb;
+        use futures::{SinkExt, StreamExt};
+        use prost::Message as _;
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        use tokio_tungstenite::tungstenite::http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue};
+        use tokio_tungstenite::tungstenite::Message;
+
+        #[allow(clippy::result_large_err, clippy::unnecessary_wraps)]
+        fn select(_: &Request, mut resp: Response) -> Result<Response, ErrorResponse> {
+            resp.headers_mut().insert(
+                SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static(pb::SUBPROTOCOL),
+            );
+            Ok(resp)
+        }
+
+        // The fake relay: records each Put and answers OK.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("ws://{}/chunks/stream", listener.local_addr().unwrap());
+        let (put_tx, mut put_rx) = mpsc::unbounded_channel::<pb::PutRequest>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(tcp, select)
+                .await
+                .unwrap();
+            while let Some(Ok(Message::Binary(bytes))) = ws.next().await {
+                let Some(pb::request::Body::Put(put)) =
+                    pb::Request::decode(&bytes[..]).unwrap().body
+                else {
+                    continue;
+                };
+                let reply = pb::Response {
+                    body: Some(pb::response::Body::Put(pb::PutResponse {
+                        address: put.address.clone(),
+                        status: pb::Status::Ok as i32,
+                        error: String::new(),
+                    })),
+                };
+                put_tx.send(put).unwrap();
+                ws.send(Message::Binary(reply.encode_to_vec().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let batch = [0x5au8; 32];
+        let secret = [7u8; SECP256K1_SECRET_LEN];
+        let owner = ant_crypto::ethereum_address_from_public_key(
+            k256::ecdsa::SigningKey::from_slice(&secret)
+                .unwrap()
+                .verifying_key(),
+        );
+        let issuer = ant_postage::StampIssuer::open_or_new(
+            dir.path().join(format!("{}.bin", hex::encode(batch))),
+            batch,
+            20,
+            16,
+            true,
+        )
+        .unwrap();
+        let rt = Arc::new(UploadRuntime {
+            issuers: std::sync::Mutex::new(HashMap::from([(batch, issuer)])),
+            stamp_key: secret,
+            batch_owner: owner,
+            postage_dir: dir.path().to_path_buf(),
+        });
+        let mut state = SwarmState::new(
+            32,
+            [0u8; 32],
+            false,
+            None,
+            None,
+            None,
+            crate::PeerEthMap::new(),
+        );
+        load_relay_routes(&state, &rt);
+        let mut peerstore = PeerStore::disabled();
+        let control = test_control();
+        let mut command = |state: &mut SwarmState, cmd| {
+            handle_control_command(state, &mut peerstore, &control, Some(rt.clone()), 0, cmd);
+        };
+
+        // Bind: an unknown batch and a non-loopback ws:// are refused.
+        for (id, url) in [
+            ([0xeeu8; 32], relay_url.clone()),
+            (batch, "ws://relay.example/chunks/stream".to_string()),
+        ] {
+            let (ack, rx) = oneshot::channel();
+            command(
+                &mut state,
+                ControlCommand::SetBatchRelay {
+                    batch_id: id,
+                    relay: Some(url),
+                    ack,
+                },
+            );
+            assert!(matches!(rx.await.unwrap(), ControlAck::Error { .. }));
+        }
+        let (ack, rx) = oneshot::channel();
+        command(
+            &mut state,
+            ControlCommand::SetBatchRelay {
+                batch_id: batch,
+                relay: Some(relay_url.clone()),
+                ack,
+            },
+        );
+        assert!(matches!(rx.await.unwrap(), ControlAck::Ok { .. }));
+        let saved = std::fs::read_to_string(dir.path().join("relays.json")).unwrap();
+        assert!(saved.contains(&relay_url), "{saved}");
+        let (ack, rx) = oneshot::channel();
+        command(&mut state, ControlCommand::PostageList { ack });
+        let ControlAck::PostageList(views) = rx.await.unwrap() else {
+            panic!("expected a postage list");
+        };
+        assert_eq!(views[0].relay.as_deref(), Some(relay_url.as_str()));
+
+        // Upload one chunk with no peers at all.
+        let payload = b"relayed by the relay";
+        let mut wire = (payload.len() as u64).to_le_bytes().to_vec();
+        wire.extend_from_slice(payload);
+        let span: [u8; 8] = wire[..8].try_into().unwrap();
+        let address = ant_crypto::bmt::bmt_hash_with_span(&span, payload).unwrap();
+        let (ack, rx) = oneshot::channel();
+        command(
+            &mut state,
+            ControlCommand::PushChunk {
+                wire: wire.clone(),
+                batch_id: batch,
+                stamp: None,
+                require_deep: false,
+                ack_when_stored: false,
+                ack,
+            },
+        );
+        let ack = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ack, ControlAck::ChunkUploaded { .. }), "{ack:?}");
+
+        let put = put_rx.recv().await.unwrap();
+        assert_eq!(put.address, address);
+        assert_eq!(put.data, wire);
+        let stamp: [u8; ant_postage::STAMP_SIZE] = put.stamp.as_slice().try_into().unwrap();
+        assert_eq!(stamp[..32], batch);
+        // A stamp the relay's full check accepts: signed by the owner, in
+        // the chunk's bucket, within the depth.
+        ant_postage::verify_stamp_owner(&address, &stamp, &owner, 20, 16).unwrap();
     }
 
     /// `PostageList` reports a registration age only for batches the node

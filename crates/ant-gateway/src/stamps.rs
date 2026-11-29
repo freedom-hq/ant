@@ -91,6 +91,10 @@ struct StampEntry {
     /// shape; only used to gate [`Self::mark_not_on_chain`].
     #[serde(skip)]
     registered_secs_ago: Option<u64>,
+    /// Ant extension: the relay this batch's uploads go through (relay
+    /// upload mode, issue #345). Absent when they are pushed directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,6 +141,7 @@ impl StampEntry {
             exists: true,
             batch_ttl: PLACEHOLDER_BATCH_TTL_SECS,
             registered_secs_ago: view.registered_secs_ago,
+            relay: view.relay.clone(),
         })
     }
 
@@ -666,6 +671,84 @@ pub async fn stamp_chunk(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("unexpected node ack for stamp lookup: {other:?}"),
         ),
+    }
+}
+
+/// `PUT /v0/storage/{batch}/relay` body.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayBody {
+    relay: String,
+}
+
+/// `PUT /v0/storage/{batch}/relay` (ant extension, relay upload mode,
+/// issue #345): upload this registered batch's chunks through a relay's
+/// `/chunks/stream` (`wss://…`; `ws://` only on loopback) instead of
+/// pushing them. Refuses web pages, like the spending routes.
+pub async fn set_batch_relay(
+    State(handle): State<GatewayHandle>,
+    Path(id): Path<String>,
+    body: Result<axum::Json<RelayBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(axum::Json(body)) = body else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "expected {\"relay\": \"wss://…/chunks/stream\"}",
+        );
+    };
+    batch_relay(&handle, &id, Some(body.relay)).await
+}
+
+/// `DELETE /v0/storage/{batch}/relay`: push the batch's chunks directly
+/// again.
+pub async fn clear_batch_relay(
+    State(handle): State<GatewayHandle>,
+    Path(id): Path<String>,
+) -> Response {
+    batch_relay(&handle, &id, None).await
+}
+
+async fn batch_relay(handle: &GatewayHandle, id: &str, relay: Option<String>) -> Response {
+    let mut reasons = Vec::new();
+    let Some(batch_id) = crate::error::parse_hex_param::<32>("batch_id", id, &mut reasons) else {
+        return crate::error::params_error(crate::error::ParamKind::Path, reasons);
+    };
+    let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
+    let cmd = ControlCommand::SetBatchRelay {
+        batch_id,
+        relay: relay.clone(),
+        ack: ack_tx,
+    };
+    if handle.commands.send(cmd).await.is_err() {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node loop is no longer accepting commands",
+        );
+    }
+    match tokio::time::timeout(POSTAGE_STATUS_TIMEOUT, ack_rx).await {
+        Ok(Ok(ControlAck::Ok { .. })) => json_ok(&serde_json::json!({
+            "batchID": hex::encode(batch_id),
+            "relay": relay,
+        })),
+        Ok(Ok(ControlAck::Error { message })) => {
+            let status = if message.contains("not registered") {
+                StatusCode::NOT_FOUND
+            } else if message.contains("no upload runtime") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else if message.contains("invalid relay URL") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_error(status, message)
+        }
+        Ok(Ok(other)) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unexpected node ack for a batch relay: {other:?}"),
+        ),
+        Ok(Err(_)) | Err(_) => {
+            json_error(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer")
+        }
     }
 }
 

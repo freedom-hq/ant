@@ -35,6 +35,15 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# Relay upload mode (issue #345): the WebSocket client to a relay's
+# /chunks/stream. Same version axum's `ws` already pulls in; TLS through
+# rustls with the ring provider and webpki roots, as reqwest uses.
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+# The relay client's TLS config is built explicitly with the ring provider
+# (the one reqwest uses; no aws-lc in the tree), so it never depends on a
+# process-wide default provider being installed.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26.11"
 tracing.workspace = true
 unsigned-varint.workspace = true
 

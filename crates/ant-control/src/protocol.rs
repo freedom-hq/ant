@@ -482,6 +482,10 @@ pub struct PostageStatusView {
     /// type-level doc). 0 when the batch is empty.
     #[serde(default)]
     pub worst_case_remaining_chunks: u64,
+    /// The relay this batch's uploads go through (relay upload mode,
+    /// issue #345); `None`: pushed directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 /// Missing-field default for [`PostageStatusView::usable`].

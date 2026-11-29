@@ -167,6 +167,15 @@ pub fn build(handle: GatewayHandle) -> Router {
         // query-only, they'd otherwise be CORS-simple and reachable
         // from any page without a preflight.
         .route("/v0/storage/quote", get(chain::storage_quote))
+        // Ant extension: upload a batch through a relay instead of pushing
+        // (relay upload mode, issue #345). It redirects the node's uploads,
+        // so like the spending routes it refuses web pages.
+        .route(
+            "/v0/storage/{batch}/relay",
+            axum::routing::put(stamps::set_batch_relay)
+                .delete(stamps::clear_batch_relay)
+                .route_layer(spend_guard.clone()),
+        )
         .route(
             "/v0/storage/buy",
             post(chain::storage_buy).route_layer(spend_guard.clone()),

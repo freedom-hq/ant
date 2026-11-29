@@ -419,6 +419,17 @@ pub enum ControlCommand {
         bought_at_block: Option<u64>,
         ack: oneshot::Sender<ControlAck>,
     },
+    /// Upload a registered batch's chunks through a relay (relay upload
+    /// mode, issue #345), or push them directly again with `relay: None`.
+    /// The binding is saved next to the batch's issuer file
+    /// (`<postage dir>/relays.json`). Acks `Ok`, or `Error` for an unknown
+    /// batch, a node without an upload runtime, or an invalid relay URL
+    /// (`wss://…/chunks/stream`; `ws://` only on loopback).
+    SetBatchRelay {
+        batch_id: [u8; 32],
+        relay: Option<String>,
+        ack: oneshot::Sender<ControlAck>,
+    },
     /// Install (or replace) the outbound SWAP settlement subsystem on
     /// the running node, so pushsync starts emitting cheques without a
     /// restart. Sent by `ant-ffi` right after it deploys / rediscovers

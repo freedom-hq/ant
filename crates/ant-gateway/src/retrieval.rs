@@ -2385,6 +2385,12 @@ pub(crate) fn upload_error_status(message: &str) -> StatusCode {
         StatusCode::PAYMENT_REQUIRED
     } else if message.contains("not usable") {
         StatusCode::BAD_REQUEST
+    } else if message.starts_with("relay refused") && message.contains("quota") {
+        // Relay upload mode (issue #345): the batch's relay quota for the
+        // day is used up.
+        StatusCode::PAYMENT_REQUIRED
+    } else if message.starts_with("relay refused") {
+        StatusCode::BAD_REQUEST
     } else if message.contains("rejected by") && message.contains("not found on-chain") {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {

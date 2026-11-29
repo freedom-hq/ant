@@ -1233,6 +1233,11 @@ async fn handle_command(fetcher: &DirFetcher, cmd: ControlCommand) {
                 message: "registered (test fixture)".into(),
             });
         }
+        ControlCommand::SetBatchRelay { ack, .. } => {
+            let _ = ack.send(ControlAck::Ok {
+                message: "relay set (test fixture)".into(),
+            });
+        }
         // Local chunk-cache writes are an antctl-only escape hatch
         // (`antctl pin`) that doesn't go through the gateway HTTP
         // path; the test fixture has no disk cache to mutate, so
