@@ -64,6 +64,17 @@
 //! A node shutting down drops the socket instead of sending bee's
 //! `1001 "node shutting down"`.
 //!
+//! # Relay listener (issue #346)
+//!
+//! An operator's relay serves [`relay_chunk_stream`] on its own, public
+//! listener (`antd --relay-addr`, [`crate::Gateway::serve_relay`]); the
+//! full API stays private. It speaks `bee-chunk-stream-v1` only, takes no
+//! connection batch, and refuses Gets. Every Put must carry a pre-signed
+//! stamp that [`crate::relay::RelayPolicy`] admits: a batch on the
+//! operator's allowlist, bee's full `Stamp.Valid` check against the listed
+//! owner, depth and bucket depth, then the batch's rate (`BUSY`) and daily
+//! quota (`UNAVAILABLE`). Pushes are counted per batch for `GET /v0/relay`.
+//!
 //! # Legacy upload-only framing
 //!
 //! A client that does **not** offer `bee-chunk-stream-v1` gets the
@@ -118,6 +129,7 @@ use tracing::debug;
 
 use crate::error::{json_error, params_error, parse_hex_param, ParamKind, Reason};
 use crate::handle::GatewayHandle;
+use crate::relay::{RelayPolicy, RelayReject};
 use crate::retrieval::{
     batch_use, bee_push_command, fetch_raw_chunk, parse_cache_header, presigned_stamp_covers,
     BatchUse, RawChunk, CHUNK_PUSH_TIMEOUT, CHUNK_REQUEST_TIMEOUT,
@@ -192,13 +204,41 @@ pub async fn chunk_stream(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     if offers_subprotocol(&headers) {
-        return v1_handshake(handle, query, &headers, ws).await;
+        return v1_handshake(handle, query, &headers, ws, None).await;
     }
     let ws = match ws {
         Ok(ws) => ws,
         Err(rejection) => return rejection.into_response(),
     };
     legacy_handshake(handle, query, &headers, ws)
+}
+
+/// `GET /chunks/stream` on the relay listener (issue #346): v1 only,
+/// uploads only, and every chunk pre-signed by the owner of a batch on
+/// the operator's allowlist ([`crate::relay`]). Stamps on one connection
+/// may come from any listed batch, so there is no connection batch.
+pub async fn relay_chunk_stream(
+    State(handle): State<GatewayHandle>,
+    Query(query): Query<StreamQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Some(policy) = handle.relay.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "relay mode is off");
+    };
+    if !offers_subprotocol(&headers) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "the relay speaks bee-chunk-stream-v1 only",
+        );
+    }
+    if headers.contains_key("swarm-postage-batch-id") {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "the relay takes pre-signed stamps, not a connection batch",
+        );
+    }
+    v1_handshake(handle, query, &headers, ws, Some(policy)).await
 }
 
 /// Whether `Sec-WebSocket-Protocol` offers [`CHUNK_STREAM_SUBPROTOCOL`]
@@ -253,6 +293,7 @@ async fn v1_handshake(
     query: StreamQuery,
     headers: &HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    relay: Option<Arc<RelayPolicy>>,
 ) -> Response {
     let Ok(ws) = ws else {
         return json_error(StatusCode::BAD_REQUEST, "not a websocket upgrade request");
@@ -338,6 +379,7 @@ async fn v1_handshake(
         default_batch,
         default_cache,
         timing: V1Timing::BEE,
+        relay,
     });
     ws.protocols([CHUNK_STREAM_SUBPROTOCOL])
         .max_message_size(MAX_WS_MESSAGE)
@@ -394,6 +436,9 @@ struct V1Conn {
     /// Cache retrieved chunks unless a request says otherwise.
     default_cache: bool,
     timing: V1Timing,
+    /// Set on the relay listener: Puts are admitted by the relay policy
+    /// and Gets are refused.
+    relay: Option<Arc<RelayPolicy>>,
 }
 
 /// A v1 connection's keepalive and write bounds (shortened by tests).
@@ -644,6 +689,15 @@ async fn write_replies(
 /// reach for `GetChunkRaw` today (no accounting on its fetcher, so no
 /// starved pool).
 async fn handle_get(conn: &V1Conn, req: pb::GetRequest) -> pb::Response {
+    if conn.relay.is_some() {
+        // A relay pays for bandwidth; it is for uploads.
+        return pb::get_response(
+            req.address,
+            pb::Status::BadRequest,
+            Vec::new(),
+            "the relay serves uploads only",
+        );
+    }
     let Ok(reference) = <[u8; 32]>::try_from(&req.address[..]) else {
         return pb::get_response(
             req.address,
@@ -711,9 +765,18 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
         return reply(pb::Status::BadRequest, "address does not match chunk data");
     };
 
-    let (batch_id, stamp) = match stamp_for(conn, &req, &address).await {
+    let admitted = match &conn.relay {
+        Some(policy) => relay_stamp(policy, &req, &address),
+        None => stamp_for(conn, &req, &address).await,
+    };
+    let (batch_id, stamp) = match admitted {
         Ok(pair) => pair,
         Err((status, error)) => return reply(status, error),
+    };
+    let record = |pushed: bool| {
+        if let Some(policy) = &conn.relay {
+            policy.record(&batch_id, req.data.len(), pushed);
+        }
     };
 
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
@@ -728,19 +791,46 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
     // push is still running). The wait ends with the stream, which
     // aborts this worker.
     let Ok(ack) = ack_rx.await else {
+        record(false);
         return reply(pb::Status::Error, "chunk push failed");
     };
     match ack {
-        ControlAck::ChunkUploaded { .. } => reply(pb::Status::Ok, ""),
+        ControlAck::ChunkUploaded { .. } => {
+            record(true);
+            reply(pb::Status::Ok, "")
+        }
         ControlAck::Error { message } => {
+            record(false);
             debug!(target: "ant_gateway", %message, "chunk stream: push failed");
             let (status, error) = push_error_reply(&message);
             reply(status, error)
         }
         other => {
+            record(false);
             debug!(target: "ant_gateway", ?other, "chunk stream: unexpected push ack");
             reply(pb::Status::Error, "chunk push failed")
         }
+    }
+}
+
+/// The relay's stamp rule: a pre-signed stamp is required, and the relay
+/// policy admits it (listed batch, bee's full stamp check, rate and
+/// quota). A refusal over the rate is `BUSY` (retry shortly), over the
+/// daily quota `UNAVAILABLE`.
+fn relay_stamp(policy: &RelayPolicy, req: &pb::PutRequest, address: &[u8; 32]) -> StampChoice {
+    let Ok(stamp) = <[u8; STAMP_SIZE]>::try_from(&req.stamp[..]) else {
+        let why = if req.stamp.is_empty() {
+            "the relay takes pre-signed stamps only"
+        } else {
+            "invalid postage stamp"
+        };
+        return Err((pb::Status::BadRequest, why));
+    };
+    match policy.admit(address, &stamp) {
+        Ok(batch) => Ok((batch, Some(stamp.to_vec()))),
+        Err(r @ RelayReject::RateLimited) => Err((pb::Status::Busy, r.reply())),
+        Err(r @ RelayReject::QuotaUsed) => Err((pb::Status::Unavailable, r.reply())),
+        Err(r) => Err((pb::Status::BadRequest, r.reply())),
     }
 }
 
@@ -765,14 +855,14 @@ fn push_error_reply(message: &str) -> (pb::Status, &'static str) {
     }
 }
 
+/// The batch a Put is stamped with and its pre-signed stamp (`None`: the
+/// node stamps it), or the reply refusing it.
+type StampChoice = Result<([u8; 32], Option<Vec<u8>>), (pb::Status, &'static str)>;
+
 /// Bee's stamp precedence: a pre-signed stamp (its batch then ignores
 /// `BatchId`), the request's `BatchId`, the connection batch. A
 /// connection batch pins both paths.
-async fn stamp_for(
-    conn: &V1Conn,
-    req: &pb::PutRequest,
-    address: &[u8; 32],
-) -> Result<([u8; 32], Option<Vec<u8>>), (pb::Status, &'static str)> {
+async fn stamp_for(conn: &V1Conn, req: &pb::PutRequest, address: &[u8; 32]) -> StampChoice {
     let bad = |e| (pb::Status::BadRequest, e);
     if !req.stamp.is_empty() {
         let Ok(stamp) = <[u8; STAMP_SIZE]>::try_from(&req.stamp[..]) else {
@@ -1324,6 +1414,7 @@ mod tests {
             on_batch_bought: None,
             on_chequebook_refused: None,
             cache: None,
+            relay: None,
         };
         (handle, node)
     }
@@ -1362,6 +1453,7 @@ mod tests {
                     default_batch: None,
                     default_cache: true,
                     timing,
+                    relay: None,
                 });
                 let done = done_tx.clone();
                 async move {
@@ -2403,5 +2495,198 @@ mod tests {
             .expect("the stream outlived its write timeout");
         assert_eq!(ended, Some(true), "the connection task panicked");
         assert!(node.gets() < 1000, "every reply was written");
+    }
+
+    // ----------------------------------------------------------- relay mode
+
+    /// A stamp by [`SECRET`] for `batch` that passes bee's full check at
+    /// bucket depth 16: the chunk's own bucket, index 0 within it.
+    fn owner_stamp(batch: [u8; 32], address: &[u8; 32]) -> Vec<u8> {
+        let bucket = ant_postage::collision_bucket_from_addr(16, address);
+        let mut index = [0u8; 8];
+        index[..4].copy_from_slice(&bucket.to_be_bytes());
+        let ts = 1u64.to_be_bytes();
+        let digest = ant_postage::postage_sign_digest(address, &batch, &index, &ts);
+        let sig = ant_crypto::sign_handshake_data(&SECRET, &digest).unwrap();
+        [&batch[..], &index[..], &ts[..], &sig[..]].concat()
+    }
+
+    /// The relay router over a fake node, with `BATCH_A` (owned by
+    /// [`SECRET`]) and `BATCH_B` (someone else's) on the allowlist. Also
+    /// the private router, for `/v0/relay`.
+    async fn serve_relay() -> (String, Arc<Node>, axum::Router, axum::Router) {
+        let (mut handle, node) = fake_node(HashMap::new());
+        let sk = k256::ecdsa::SigningKey::from_bytes(&SECRET.into()).unwrap();
+        let owner = ant_crypto::ethereum_address_from_public_key(sk.verifying_key());
+        let dir = std::env::temp_dir().join(format!(
+            "ant-relay-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("allowlist.json");
+        let entry = |batch: [u8; 32], owner: [u8; 20]| {
+            format!(
+                r#"{{ "batchId": "{}", "owner": "{}", "depth": 20, "bucketDepth": 16 }}"#,
+                hex::encode(batch),
+                hex::encode(owner)
+            )
+        };
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{ "batches": [ {}, {} ] }}"#,
+                entry(BATCH_A, owner),
+                entry(BATCH_B, [0x42; 20])
+            ),
+        )
+        .unwrap();
+        let limits = crate::relay::RelayLimits {
+            chunks_per_second: 1000,
+            max_chunks_per_day: None,
+        };
+        handle.relay = Some(Arc::new(
+            crate::relay::RelayPolicy::load(&path, limits).unwrap(),
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let private = crate::router::build(handle.clone());
+        let relay = crate::router::build_relay(handle);
+        let base = listen(relay.clone()).await;
+        (base, node, private, relay)
+    }
+
+    async fn get_json(router: &axum::Router, path: &str) -> (u16, serde_json::Value) {
+        use tower::ServiceExt;
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::get(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn the_relay_takes_only_owner_stamped_chunks_of_listed_batches() {
+        let (base, node, private, relay) = serve_relay().await;
+
+        // v1 only, and no connection batch.
+        let batch_header = hex::encode(BATCH_A);
+        assert_eq!(
+            handshake_status(
+                &base,
+                "",
+                &[("swarm-postage-batch-id", batch_header.as_str())]
+            )
+            .await,
+            400
+        );
+        match connect(&base, "", &[], false).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status().as_u16(), 400);
+            }
+            other => panic!(
+                "the legacy framing upgraded on the relay: {:?}",
+                other.is_ok()
+            ),
+        }
+        let (mut ws, selected) = connect(&base, "", &[], true).await.unwrap();
+        assert_eq!(selected.as_deref(), Some(CHUNK_STREAM_SUBPROTOCOL));
+
+        // The owner's stamp on a listed batch is pushed with that stamp.
+        let (addr, wire) = cac(b"relayed");
+        send(
+            &mut ws,
+            &put(&addr, &wire, &owner_stamp(BATCH_A, &addr), &[]),
+        )
+        .await;
+        let p = put_reply(&mut ws).await;
+        assert_eq!((p.status, p.error.as_str()), (Status::Ok as i32, ""));
+
+        // Everything else is refused before it reaches the node.
+        let refused = [
+            // A listed batch, but not SECRET's.
+            (
+                cac(b"not the owner"),
+                Some(BATCH_B),
+                "stamp is not signed by the batch owner",
+            ),
+            (
+                cac(b"unlisted"),
+                Some(BATCH_UNKNOWN),
+                "batch not accepted by this relay",
+            ),
+            // The relay never stamps with batches of its own.
+            (
+                cac(b"no stamp"),
+                None,
+                "the relay takes pre-signed stamps only",
+            ),
+        ];
+        for ((a, w), batch, why) in refused {
+            let req = match batch {
+                Some(b) => put(&a, &w, &owner_stamp(b, &a), &[]),
+                None => put(&a, &w, &[], &BATCH_A),
+            };
+            send(&mut ws, &req).await;
+            let p = put_reply(&mut ws).await;
+            assert_eq!(
+                (p.status, p.error.as_str()),
+                (Status::BadRequest as i32, why)
+            );
+        }
+        // Gets are not served.
+        send(&mut ws, &get(&addr, pb::CacheOption::Default)).await;
+        let g = get_reply(&mut ws).await;
+        assert_eq!(
+            (g.status, g.error.as_str()),
+            (Status::BadRequest as i32, "the relay serves uploads only")
+        );
+        assert_eq!(
+            node.seen(),
+            vec![Seen::PushChunk {
+                batch_id: BATCH_A,
+                stamp: Some(owner_stamp(BATCH_A, &addr)),
+            }]
+        );
+
+        // The operator's view, on the private API.
+        let (status, usage) = get_json(&private, "/v0/relay").await;
+        assert_eq!(status, 200);
+        assert_eq!(usage["allowlist"]["batches"], 2);
+        assert_eq!(usage["refusedUnlisted"], 1);
+        let batch = |id: [u8; 32]| {
+            usage["batches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["batchId"] == hex::encode(id))
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(batch(BATCH_A)["chunksPushed"], 1);
+        assert_eq!(batch(BATCH_A)["bytesPushed"], wire.len());
+        assert_eq!(batch(BATCH_B)["chunksRefused"], 1);
+
+        // Only the two relay routes are served on the relay address.
+        assert_eq!(get_json(&relay, "/v0/relay").await.0, 404);
+        assert_eq!(get_json(&relay, "/stamps").await.0, 404);
+        assert_eq!(get_json(&relay, "/health").await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn relay_status_is_404_when_relay_mode_is_off() {
+        let (_, _, private) = serve(HashMap::new()).await;
+        assert_eq!(get_json(&private, "/v0/relay").await.0, 404);
     }
 }

@@ -37,6 +37,9 @@ const AGENT: &str = concat!("antd/", env!("CARGO_PKG_VERSION"));
 /// agnostic and can be reused in other embedders.
 const BEE_API_VERSION: &str = "7.2.0";
 
+/// How often relay mode checks its allowlist file for changes.
+const RELAY_ALLOWLIST_RELOAD: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Parser, Debug, Clone)]
 #[command(name = "antd", version, about = "Ant Swarm light node (M1.0)")]
 struct Opt {
@@ -151,6 +154,30 @@ struct Opt {
     /// literal clients use (`192.168.1.5`) as well.
     #[arg(long, value_delimiter = ',')]
     allowed_hosts: Vec<String>,
+
+    /// Relay mode (issue #346): also serve a public `/chunks/stream` on
+    /// this address, for chunks other nodes stamped themselves with
+    /// batches on `--relay-allowlist`. This node pushes them and pays
+    /// SWAP, so it needs a funded chequebook. Only `/chunks/stream` and
+    /// `/health` are served there; the full API stays on `--api-addr`,
+    /// where `GET /v0/relay` reports per-batch usage.
+    #[arg(long, requires = "relay_allowlist")]
+    relay_addr: Option<SocketAddr>,
+
+    /// The relay's allowlist: a JSON file listing the batches it accepts,
+    /// each with owner, depth and bucket depth. Re-read when it changes.
+    #[arg(long, requires = "relay_addr")]
+    relay_allowlist: Option<PathBuf>,
+
+    /// The relay's default rate limit per batch, in chunks per second.
+    /// An allowlist entry's `chunksPerSecond` overrides it.
+    #[arg(long, default_value_t = 100)]
+    relay_chunks_per_second: u32,
+
+    /// The relay's default quota per batch, in chunks per UTC day. Unset:
+    /// none. An allowlist entry's `maxChunksPerDay` overrides it.
+    #[arg(long)]
+    relay_max_chunks_per_day: Option<u64>,
 
     /// Externally reachable multiaddrs to advertise via libp2p-identify.
     /// Bee bootnodes stall our handshake by 10 s when their peerstore lacks a
@@ -860,6 +887,22 @@ async fn main() -> Result<()> {
         gateway_chequebook: std::sync::OnceLock::new(),
         wallet: WalletCoord::default(),
     });
+    let relay_policy = match opt.relay_allowlist.as_ref() {
+        Some(path) => {
+            if opt.no_http_api {
+                return Err(anyhow!(
+                    "--relay-addr needs the HTTP API; drop --no-http-api"
+                ));
+            }
+            let limits = ant_gateway::RelayLimits {
+                chunks_per_second: opt.relay_chunks_per_second,
+                max_chunks_per_day: opt.relay_max_chunks_per_day,
+            };
+            let policy = ant_gateway::RelayPolicy::load(path, limits).context("relay mode")?;
+            Some(Arc::new(policy))
+        }
+        None => None,
+    };
     let gateway_task = if opt.no_http_api {
         None
     } else {
@@ -889,8 +932,24 @@ async fn main() -> Result<()> {
             on_chequebook_refused: Some(settlement_on_buy.refused_hook()),
             // For `/v0/cache`: the caches the node loop uses.
             cache: Some(chunk_caches),
+            relay: relay_policy.clone(),
         };
-        Some(tokio::spawn(Gateway::serve(handle, api_addr)))
+        let relay = relay_policy.zip(opt.relay_addr);
+        // The relay listener runs in the gateway task, so a relay that
+        // can't bind stops the daemon the way the API does.
+        Some(tokio::spawn(async move {
+            match relay {
+                None => Gateway::serve(handle, api_addr).await,
+                Some((policy, relay_addr)) => {
+                    tokio::spawn(policy.watch(RELAY_ALLOWLIST_RELOAD));
+                    tokio::try_join!(
+                        Gateway::serve(handle.clone(), api_addr),
+                        Gateway::serve_relay(handle, relay_addr),
+                    )
+                    .map(|_| ())
+                }
+            }
+        }))
     };
 
     // With a write RPC, rediscovering batches and a chequebook from the

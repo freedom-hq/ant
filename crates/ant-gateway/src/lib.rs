@@ -58,6 +58,8 @@ mod hosts;
 #[cfg(feature = "http-api")]
 mod pins;
 #[cfg(feature = "http-api")]
+pub mod relay;
+#[cfg(feature = "http-api")]
 mod retrieval;
 #[cfg(feature = "http-api")]
 mod router;
@@ -87,6 +89,8 @@ pub use handle::{
 };
 #[cfg(feature = "http-api")]
 pub use hosts::HostPolicy;
+#[cfg(feature = "http-api")]
+pub use relay::{RelayLimits, RelayPolicy};
 #[cfg(feature = "http-api")]
 pub use tags::TagRegistry;
 
@@ -190,6 +194,32 @@ impl Gateway {
 }
 
 #[cfg(feature = "http-api")]
+impl Gateway {
+    /// Serve the relay listener (issue #346) on `addr`: only
+    /// `/chunks/stream`, with every chunk admitted by `handle.relay`, and
+    /// `/health`. Meant for a public address; the full API stays on its
+    /// own, private listener.
+    pub async fn serve_relay(handle: GatewayHandle, addr: SocketAddr) -> Result<(), GatewayError> {
+        if handle.relay.is_none() {
+            return Err(GatewayError::Serve(std::io::Error::other(
+                "serve_relay needs a relay policy on the handle",
+            )));
+        }
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| GatewayError::Bind { addr, source: e })?;
+        let local = listener.local_addr().map_err(GatewayError::Serve)?;
+        tracing::info!(target: "ant_gateway", "relay listening on {local}");
+        axum::serve(
+            listener,
+            router::build_relay(handle).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .map_err(GatewayError::Serve)
+    }
+}
+
+#[cfg(feature = "http-api")]
 #[doc(hidden)]
 pub mod testkit {
     //! In-process helpers for crate-internal and integration tests.
@@ -200,4 +230,5 @@ pub mod testkit {
     //! is unstable by design.
     pub use crate::handle::GatewayHandle;
     pub use crate::router::build as build_router;
+    pub use crate::router::build_relay as build_relay_router;
 }
