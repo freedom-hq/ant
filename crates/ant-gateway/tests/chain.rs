@@ -2488,3 +2488,86 @@ async fn batch_writes_read_only_the_owner_and_depth() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{json}");
     assert_eq!(calls[..2], [OWNER, DEPTH], "{calls:?}");
 }
+
+/// `POST /v0/storage/connect` with a JSON body and optional browser headers.
+async fn connect(
+    router: axum::Router,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/v0/storage/connect")
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = send(router, req.body(Body::from(body.to_string())).unwrap()).await;
+    let status = resp.status();
+    let json: Value = serde_json::from_slice(&body_bytes(resp).await).unwrap_or(Value::Null);
+    (status, json)
+}
+
+/// `POST /v0/storage/connect` (freedom-browser#1404's `swarm_addBatch`):
+/// a batch someone else paid for is adopted only if this node's wallet owns
+/// it and it has balance left; it is registered with its on-chain depth and
+/// bound to the relay given. Web pages are refused.
+#[tokio::test]
+async fn storage_connect_adopts_only_this_nodes_live_batches() {
+    let refused: [(String, StatusCode); 5] = [
+        (
+            format!(r#"{{"batchId":"{}"}}"#, hex::encode(FOREIGN_BATCH)),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!(r#"{{"batchId":"{}"}}"#, hex::encode(MISSING_BATCH)),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!(r#"{{"batchId":"{}"}}"#, hex::encode(EXPIRED_BATCH)),
+            StatusCode::GONE,
+        ),
+        (r#"{"batchId":"zz"}"#.to_string(), StatusCode::BAD_REQUEST),
+        (r#"{"id":"00"}"#.to_string(), StatusCode::BAD_REQUEST),
+    ];
+    for (body, want) in refused {
+        let (router, seen) =
+            status_router_recording_registrations(snapshot_with_one_peer(), chain_ctx(None));
+        let (status, json) = connect(router, &body, &[]).await;
+        assert_eq!(status, want, "{body}: {json}");
+        assert!(seen.lock().unwrap().is_empty(), "{body} registered a batch");
+    }
+
+    let ours = [0xA5u8; 32];
+    let body = format!(
+        r#"{{"batchId":"0x{}","relay":"wss://relay.example/chunks/stream"}}"#,
+        hex::encode(ours)
+    );
+    let (router, seen) =
+        status_router_recording_registrations(snapshot_with_one_peer(), chain_ctx(None));
+    for headers in [
+        &[("origin", "https://evil.example")][..],
+        &[("sec-fetch-site", "cross-site")][..],
+    ] {
+        assert_eq!(
+            connect(router.clone(), &body, headers).await.0,
+            StatusCode::FORBIDDEN,
+            "{headers:?}"
+        );
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "a web page registered a batch"
+    );
+
+    let (status, json) = connect(router, &body, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["batchID"], hex::encode(ours));
+    assert_eq!(json["depth"], FAKE_BATCH_DEPTH);
+    assert_eq!(json["bucketDepth"], 16);
+    assert_eq!(json["relay"], "wss://relay.example/chunks/stream");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(ours, FAKE_BATCH_DEPTH, true, None)]
+    );
+}

@@ -946,11 +946,33 @@ async fn register_batch(
     immutable: bool,
     bought_at_block: Option<u64>,
 ) -> Result<(), Response> {
+    register_batch_with(
+        handle,
+        batch_id,
+        depth,
+        POSTAGE_BUCKET_DEPTH,
+        immutable,
+        bought_at_block,
+    )
+    .await
+}
+
+/// [`register_batch`] for a batch whose bucket depth is read from the
+/// chain rather than the one this node buys with.
+#[allow(clippy::result_large_err)] // axum Response-as-Err, see lib.rs
+async fn register_batch_with(
+    handle: &GatewayHandle,
+    batch_id: [u8; 32],
+    depth: u8,
+    bucket_depth: u8,
+    immutable: bool,
+    bought_at_block: Option<u64>,
+) -> Result<(), Response> {
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
     let cmd = ControlCommand::RegisterBatch {
         batch_id,
         depth,
-        bucket_depth: POSTAGE_BUCKET_DEPTH,
+        bucket_depth,
         immutable,
         bought_at_block,
         ack: ack_tx,
@@ -1903,4 +1925,125 @@ mod dilute_floor_tests {
         assert!(!dilute_clears_floor(0, 1, floor, u128::MAX));
         assert!(!dilute_clears_floor(u128::MAX, 255, floor, price));
     }
+}
+
+/// `POST /v0/storage/connect` body.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ConnectBody {
+    batch_id: String,
+    relay: Option<String>,
+}
+
+/// `POST /v0/storage/connect {"batchId", "relay"?}` (ant extension): adopt
+/// a batch someone else paid for, such as a storage provider that bought it
+/// for this node (freedom-browser#1404's `swarm_addBatch`). It must be owned
+/// by this node's wallet and not have run out; it is then registered with
+/// its on-chain depth and bucket depth, so the node stamps with it, and,
+/// with `relay`, bound to that relay (relay upload mode, #345). Refuses web
+/// pages, like the spending routes.
+pub async fn storage_connect(
+    State(handle): State<GatewayHandle>,
+    body: Result<Json<ConnectBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(body)) = body else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "expected {\"batchId\": \"<64 hex>\", \"relay\"?: \"wss://…/chunks/stream\"}",
+        );
+    };
+    let Some(batch_id) = hex::decode(body.batch_id.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid batchId");
+    };
+    let Some(chain) = handle.chain() else {
+        if handle.chain_state().is_none() {
+            return crate::error::chain_initializing();
+        }
+        return json_error(StatusCode::NOT_IMPLEMENTED, "no chain RPC configured");
+    };
+    let read = tokio::time::timeout(CHAIN_RPC_TIMEOUT, async {
+        let meta = chain.reader.batch_meta(batch_id).await?;
+        let remaining = if meta.owner == [0u8; 20] {
+            0
+        } else {
+            chain.reader.batch_remaining_balance(batch_id).await?
+        };
+        Ok::<_, String>((meta, remaining))
+    })
+    .await;
+    let (meta, remaining) = match read {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::warn!(target: "ant_gateway", error = %e, "batch connect: chain read failed");
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "could not read the batch from the chain",
+            );
+        }
+        Err(_) => return json_error(StatusCode::GATEWAY_TIMEOUT, "reading the batch timed out"),
+    };
+    if meta.owner == [0u8; 20] {
+        return json_error(StatusCode::NOT_FOUND, "batch not found");
+    }
+    if meta.owner != chain.wallet_eth {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "batch is owned by 0x{}, not this node (0x{})",
+                hex::encode(meta.owner),
+                hex::encode(chain.wallet_eth)
+            ),
+        );
+    }
+    if remaining == 0 {
+        return json_error(StatusCode::GONE, "batch has expired");
+    }
+    if let Err(resp) = register_batch_with(
+        &handle,
+        batch_id,
+        meta.depth,
+        meta.bucket_depth,
+        meta.immutable,
+        None,
+    )
+    .await
+    {
+        return resp;
+    }
+    if let Some(relay) = &body.relay {
+        let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
+        let cmd = ControlCommand::SetBatchRelay {
+            batch_id,
+            relay: Some(relay.clone()),
+            ack: ack_tx,
+        };
+        if handle.commands.send(cmd).await.is_err() {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node loop is no longer accepting commands",
+            );
+        }
+        match tokio::time::timeout(CHAIN_RPC_TIMEOUT, ack_rx).await {
+            Ok(Ok(ControlAck::Ok { .. })) => {}
+            Ok(Ok(ControlAck::Error { message })) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("batch registered, but its relay was not set: {message}"),
+                );
+            }
+            _ => return json_error(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer"),
+        }
+    }
+    Json(serde_json::json!({
+        "batchID": hex::encode(batch_id),
+        "owner": hex::encode(meta.owner),
+        "depth": meta.depth,
+        "bucketDepth": meta.bucket_depth,
+        "immutable": meta.immutable,
+        "relay": body.relay,
+    }))
+    .into_response()
 }
