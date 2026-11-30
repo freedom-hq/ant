@@ -143,6 +143,8 @@ pub struct RelayPolicy {
     reload_error: Mutex<Option<String>>,
     /// Verify-and-heal of the relay's pushes (#347), when on.
     heal: OnceLock<Arc<RelayHeal>>,
+    /// When the counters started (Unix seconds).
+    started_at: u64,
 }
 
 impl RelayPolicy {
@@ -165,6 +167,7 @@ impl RelayPolicy {
             refused_unlisted: AtomicU64::new(0),
             reload_error: Mutex::new(None),
             heal: OnceLock::new(),
+            started_at: unix_now(),
         })
     }
 
@@ -331,6 +334,7 @@ impl RelayPolicy {
         }
         batches.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
         RelayStatus {
+            started_at: self.started_at,
             allowlist: AllowlistStatus {
                 path: self.path.display().to_string(),
                 batches: allow.entries.len(),
@@ -368,6 +372,10 @@ pub(crate) async fn not_on_relay() -> axum::response::Response {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayStatus {
+    /// When the counters below started (Unix seconds): the relay's start.
+    /// They live in memory, so a poller that sees this change knows they
+    /// started again from zero.
+    pub started_at: u64,
     pub allowlist: AllowlistStatus,
     pub limits: LimitsStatus,
     /// Chunks refused because their batch isn't listed.
@@ -639,6 +647,7 @@ mod tests {
         );
 
         let status = policy.status();
+        assert!(status.started_at > 0 && status.started_at <= unix_now());
         assert_eq!(status.allowlist.batches, 2);
         assert_eq!(status.refused_unlisted, 1);
         let a_status = status
