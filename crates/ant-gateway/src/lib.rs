@@ -60,6 +60,8 @@ mod pins;
 #[cfg(feature = "http-api")]
 pub mod relay;
 #[cfg(feature = "http-api")]
+pub mod relay_heal;
+#[cfg(feature = "http-api")]
 mod retrieval;
 #[cfg(feature = "http-api")]
 mod router;
@@ -91,6 +93,8 @@ pub use handle::{
 pub use hosts::HostPolicy;
 #[cfg(feature = "http-api")]
 pub use relay::{RelayLimits, RelayPolicy};
+#[cfg(feature = "http-api")]
+pub use relay_heal::{HealTiming, RelayHeal};
 #[cfg(feature = "http-api")]
 pub use tags::TagRegistry;
 

@@ -23,15 +23,22 @@
 //! batch. Each batch has a token-bucket rate limit and a per-UTC-day chunk
 //! quota, and its pushes are counted for the operator
 //! (`GET /v0/relay` on the node's private API).
+//!
+//! With heal on ([`crate::relay_heal`], #347), every chunk the relay
+//! pushed is read back from the network later and pushed again if it's
+//! missing; `GET /v0/relay` then also counts each batch's read-backs and
+//! re-pushes, which the relay pays for as well.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ant_postage::{verify_stamp_owner, MAX_BUCKET_DEPTH, STAMP_SIZE};
 use serde::{Deserialize, Serialize};
+
+use crate::relay_heal::{HealStatus, HealUsage, RelayHeal};
 
 /// A token bucket holds this many seconds' worth of chunks, so a batch
 /// can burst briefly above its rate.
@@ -134,6 +141,8 @@ pub struct RelayPolicy {
     state: Mutex<HashMap<[u8; 32], BatchState>>,
     refused_unlisted: AtomicU64,
     reload_error: Mutex<Option<String>>,
+    /// Verify-and-heal of the relay's pushes (#347), when on.
+    heal: OnceLock<Arc<RelayHeal>>,
 }
 
 impl RelayPolicy {
@@ -155,7 +164,19 @@ impl RelayPolicy {
             state: Mutex::new(HashMap::new()),
             refused_unlisted: AtomicU64::new(0),
             reload_error: Mutex::new(None),
+            heal: OnceLock::new(),
         })
+    }
+
+    /// Check every chunk this relay pushes with `heal` ([`crate::relay_heal`]).
+    /// Set once; a second call is ignored.
+    pub fn set_heal(&self, heal: Arc<RelayHeal>) {
+        let _ = self.heal.set(heal);
+    }
+
+    #[must_use]
+    pub fn heal(&self) -> Option<&Arc<RelayHeal>> {
+        self.heal.get()
     }
 
     /// Re-read the allowlist if the file changed. On an error the
@@ -284,6 +305,7 @@ impl RelayPolicy {
         let allow = Arc::clone(&self.allow.read().expect("relay allowlist lock"));
         let states = self.state.lock().expect("relay lock");
         let today = unix_now() / 86_400;
+        let heal = self.heal.get();
         let mut batches: Vec<RelayBatchStatus> = states
             .iter()
             .map(|(id, s)| RelayBatchStatus {
@@ -291,8 +313,22 @@ impl RelayPolicy {
                 listed: allow.entries.contains_key(id),
                 chunks_today: if s.day == today { s.today } else { 0 },
                 usage: s.usage,
+                heal: heal.map_or_default(|h| h.usage(id)),
             })
             .collect();
+        // Batches only the heal has touched since start-up: a queue left
+        // from before a restart.
+        for (id, h) in heal.map_or_default(|h| h.batches()) {
+            if !states.contains_key(&id) {
+                batches.push(RelayBatchStatus {
+                    batch_id: hex::encode(id),
+                    listed: allow.entries.contains_key(&id),
+                    chunks_today: 0,
+                    usage: BatchUsage::default(),
+                    heal: h,
+                });
+            }
+        }
         batches.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
         RelayStatus {
             allowlist: AllowlistStatus {
@@ -306,6 +342,7 @@ impl RelayPolicy {
                 max_chunks_per_day: self.limits.max_chunks_per_day,
             },
             refused_unlisted: self.refused_unlisted.load(Ordering::Relaxed),
+            heal: heal.map(|h| h.status()),
             batches,
         }
     }
@@ -335,6 +372,8 @@ pub struct RelayStatus {
     pub limits: LimitsStatus,
     /// Chunks refused because their batch isn't listed.
     pub refused_unlisted: u64,
+    /// The verify-and-heal queue; `null` when heal is off.
+    pub heal: Option<HealStatus>,
     /// Every batch the relay has seen a chunk for since it started.
     pub batches: Vec<RelayBatchStatus>,
 }
@@ -367,6 +406,9 @@ pub struct RelayBatchStatus {
     pub chunks_today: u64,
     #[serde(flatten)]
     pub usage: BatchUsage,
+    /// Read-backs and re-pushes, which the relay pays for too.
+    #[serde(flatten)]
+    pub heal: HealUsage,
 }
 
 /// The client-facing reason for a stamp `verify_stamp_owner` refused.
