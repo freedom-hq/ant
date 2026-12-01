@@ -2512,7 +2512,9 @@ mod tests {
                 retry: Duration::from_millis(50),
                 tick: Duration::from_millis(20),
                 remember: Duration::from_hours(1),
+                max_wait: Duration::from_mins(10),
                 max_queue_bytes: 1 << 20,
+                max_verdicts: 1 << 16,
             },
         )
         .unwrap();
