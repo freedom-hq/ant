@@ -282,12 +282,14 @@ fn within_fresh_grace(registered_secs_ago: Option<u64>) -> bool {
 /// (`POST /v0/storage/connect`), so its creation block is known, within
 /// [`FRESH_BATCH_GRACE`]; `None` otherwise. A write route that reads
 /// such a batch's owner as zero is most likely talking to an RPC backend
-/// that hasn't seen the batch's block yet, and can trust this view (the
-/// node wallet owns every batch it buys, and connect only adopts batches
-/// the node's stamp key owns, which is the wallet unless antd runs with
-/// a legacy `--postage-owner-key`; its depth follows each dilute)
-/// instead. A failed postage-list
-/// request is the error response, not `None`.
+/// that hasn't seen the batch's block yet, and can trust this view
+/// instead (its depth follows each dilute). The view doesn't say who
+/// owns the batch: the node wallet owns every batch it buys, but
+/// connect adopts batches the node's stamp key owns, which is a
+/// different address under antd's legacy `--postage-owner-key` — a
+/// caller that needs the wallet to own it (an owner-only resize) must
+/// only trust this when the stamp key is the wallet. A failed
+/// postage-list request is the error response, not `None`.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn just_bought_batch(
     handle: &GatewayHandle,

@@ -1202,9 +1202,15 @@ pub async fn topup_stamp(
 /// check keeps a margin ([`DILUTE_MARGIN_BLOCKS`] of storage rent off the
 /// balance, [`DILUTE_FLOOR_HEADROOM`] on the floor), since the
 /// transaction executes a few blocks after the read. A batch this
-/// node bought within the last few minutes that the chain read can't
-/// see yet (a lagging RPC backend) is checked against the node's own
-/// view of it instead of answering `404`.
+/// node bought (or connected) within the last few minutes that the
+/// chain read can't see yet (a lagging RPC backend) is checked against
+/// the node's own view of it instead of answering `404` — but only when
+/// the wallet also signs stamps ([`ChainContext::stamp_owner`] is
+/// `None`), since that view assumes the wallet owns the batch. With
+/// antd's legacy `--postage-owner-key`, a connected batch is owned by
+/// the stamp key, which `increaseDepth` (owner-only) would refuse from
+/// the wallet, so there the zero owner stands (`404`) until the chain
+/// read catches up.
 pub async fn dilute_stamp(
     State(handle): State<GatewayHandle>,
     Path((id, depth)): Path<(String, u8)>,
@@ -1229,12 +1235,20 @@ pub async fn dilute_stamp(
         Ok(m) => m,
         Err(r) => return r,
     };
-    // A zero owner is "not on chain", unless this node bought the batch
-    // moments ago: then the RPC backend that answered most likely
-    // hasn't seen the buy's block yet (the `/stamps` grace), and the
-    // node's own view stands in for it (the node wallet owns what it
-    // buys, and the view's depth follows each dilute).
-    let just_bought = if meta.owner == [0u8; 20] {
+    // A zero owner is "not on chain", unless this node bought (or
+    // connected) the batch moments ago: then the RPC backend that
+    // answered most likely hasn't seen its block yet (the `/stamps`
+    // grace), and the node's own view stands in for it, skipping the
+    // owner check. That is sound only when every batch the view can hold
+    // is the wallet's: the node's own buys always are, and connect
+    // adopts batches owned by the stamp key, which is the wallet unless
+    // antd runs with a separate `--postage-owner-key`. With that split
+    // key a just-connected batch is the stamp key's, and the wallet's
+    // `increaseDepth` would revert and burn the gas; the view can't tell
+    // a buy from a connect, so the split-key node takes no shortcut and
+    // the zero owner answers `404` (the view's depth follows each
+    // dilute).
+    let just_bought = if meta.owner == [0u8; 20] && chain.stamp_owner.is_none() {
         match crate::stamps::just_bought_batch(&handle, batch_id).await {
             Ok(v) => v,
             Err(r) => return r,

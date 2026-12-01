@@ -1099,6 +1099,42 @@ async fn dilute_trusts_the_node_for_a_batch_it_just_bought() {
     }
 }
 
+/// R3-M1: with a separate stamp key (antd's `--postage-owner-key`), a
+/// fresh batch in the node's view may be one `storage/connect` adopted,
+/// owned by the stamp key, not the wallet that would send the owner-only
+/// `increaseDepth`. The view can't tell, so a zero owner is not
+/// trusted there: `404`, nothing sent, where the same view with the
+/// wallet signing stamps dilutes.
+#[tokio::test]
+async fn dilute_does_not_trust_a_fresh_view_under_a_separate_stamp_key() {
+    let missing = hex::encode(MISSING_BATCH);
+    let up = format!("/stamps/dilute/{missing}/{}", FAKE_BATCH_DEPTH + 1);
+    let writer = Arc::new(FundingWriter::default());
+    let ctx = Arc::new(ChainContext {
+        reader: Arc::new(FakeChain),
+        wallet_eth: [0x11; 20],
+        stamp_owner: Some([0x22; 20]),
+        chequebook: ChequebookSlot::new(None),
+        chain_id: 100,
+        writer: Some(writer.clone()),
+        writes: WriteGate::default(),
+        tx_lock: WalletTxLock::default(),
+    });
+    let (router, seen) = status_router_with_postage(
+        snapshot_with_one_peer(),
+        ctx,
+        vec![missing_batch_view(
+            FAKE_BATCH_DEPTH,
+            Some(5),
+            Some(48_500_001),
+        )],
+    );
+    let (status, json) = req(router, Method::PATCH, &up).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+    assert!(writer.calls().is_empty(), "{:?}", writer.calls());
+    assert!(seen.lock().unwrap().is_empty(), "re-registered");
+}
+
 #[tokio::test]
 async fn deposit_requires_amount() {
     let router = status_router_with_chain(snapshot_with_one_peer(), chain_ctx_rw(Some([0xCD; 20])));
