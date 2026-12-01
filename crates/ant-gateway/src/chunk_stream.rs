@@ -806,7 +806,17 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
             };
             (heal, record)
         });
-    let mut cmd = bee_push_command(soc_address, req.data.clone(), batch_id, stamp, ack_tx);
+    // A relay pushes what it accepts itself: relaying it on would loop a
+    // batch bound to this node's own relay back into it.
+    let direct = conn.relay.is_some();
+    let mut cmd = bee_push_command(
+        soc_address,
+        req.data.clone(),
+        batch_id,
+        stamp,
+        direct,
+        ack_tx,
+    );
     if conn.relay.is_some() {
         // A relayed chunk must reach its neighbourhood, as an upload job's
         // does: its uploader can't repair a shallow placement, and neither
@@ -1068,6 +1078,7 @@ async fn handle_upload_stream(
             stamp,
             // Bee-parity accept-shallow (see POST /chunks).
             require_deep: false,
+            direct: false,
             ack_when_stored: false,
             ack: ack_tx,
         };
@@ -1202,6 +1213,8 @@ mod tests {
     struct Node {
         chunks: HashMap<[u8; 32], Vec<u8>>,
         seen: StdMutex<Vec<Seen>>,
+        /// Each push's `direct` flag, in order.
+        directs: StdMutex<Vec<bool>>,
         /// Answer `PostageList` with a failure instead.
         postage_down: AtomicBool,
         /// `PushChunk`s that required a deep receipt.
@@ -1268,11 +1281,13 @@ mod tests {
                 ack,
                 wire,
                 require_deep,
+                direct,
                 ..
             } => {
                 if require_deep {
                     node.deep_pushes.fetch_add(1, Ordering::SeqCst);
                 }
+                node.directs.lock().unwrap().push(direct);
                 node.seen
                     .lock()
                     .unwrap()
@@ -1288,8 +1303,10 @@ mod tests {
                 batch_id,
                 stamp,
                 ack,
+                direct,
                 ..
             } => {
+                node.directs.lock().unwrap().push(direct);
                 node.seen.lock().unwrap().push(Seen::PushSoc {
                     address,
                     batch_id,
@@ -1329,6 +1346,7 @@ mod tests {
         let node = Arc::new(Node {
             chunks,
             seen: StdMutex::new(Vec::new()),
+            directs: StdMutex::new(Vec::new()),
             postage_down: AtomicBool::new(false),
             deep_pushes: std::sync::atomic::AtomicUsize::new(0),
             verified: StdMutex::new(Vec::new()),
@@ -1771,6 +1789,8 @@ mod tests {
                 },
             ]
         );
+        // The private listener's pushes may be relayed.
+        assert_eq!(*node.directs.lock().unwrap(), vec![false, false]);
     }
 
     #[tokio::test]
@@ -2651,6 +2671,9 @@ mod tests {
                 stamp: Some(owner_stamp(BATCH_A, &addr)),
             }]
         );
+        // The relay pushes it itself: never relayed on (a batch bound to
+        // this node's own relay would loop).
+        assert_eq!(*node.directs.lock().unwrap(), vec![true]);
 
         // The operator's view, on the private API.
         let (status, usage) = get_json(&private, "/v0/relay").await;

@@ -1018,6 +1018,10 @@ async fn main() -> Result<()> {
     // PLAN.md J.4.1) can buy a batch at runtime and immediately upload.
     // Captured before `upload` is moved into the node loop below.
     let light_mode = upload.is_some();
+    // Who the node signs stamps as: the wallet, or the legacy
+    // `--postage-owner-key`. `POST /v0/storage/connect` only adopts a
+    // batch this address owns, since no other owner's stamps validate.
+    let stamp_owner = upload.as_ref().map(|u| u.batch_owner);
 
     // Outbound SWAP settlement (Phase 7b). Resolve the chequebook in
     // priority order: an operator-supplied `--chequebook` (+ `--swap-key`),
@@ -1109,6 +1113,7 @@ async fn main() -> Result<()> {
             resolve_logs_rpc(&opt),
             opt.postage_contract.clone(),
             eth,
+            stamp_owner,
             chequebook_addr,
             ant_chain::tx::GNOSIS_CHAIN_ID,
             Some(signing_secret),

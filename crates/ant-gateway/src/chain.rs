@@ -37,6 +37,22 @@ const POSTAGE_BUCKET_DEPTH: u8 = 16;
 /// endpoint surfaces as `504` rather than hanging the HTTP handler.
 const CHAIN_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many times `POST /v0/storage/connect` re-reads a batch whose owner
+/// reads as zero, [`CONNECT_UNSEEN_DELAY`] apart, before answering `404`.
+/// A batch bought for this node moments ago may not have reached the RPC
+/// backend that answers yet (the same lag `/stamps`' fresh-batch grace
+/// covers); three Gnosis blocks is plenty for a lagging backend.
+const CONNECT_UNSEEN_REREADS: u32 = 3;
+const CONNECT_UNSEEN_DELAY: Duration = Duration::from_secs(5);
+
+/// A batch `POST /v0/storage/connect` reads as created (or last diluted)
+/// fewer than this many blocks before the head is registered as just
+/// bought, so the node reports it unusable and reads storers' "not found
+/// on-chain" as propagation lag, as it does after its own buy. Bee's
+/// confirmation window: 10 blocks past creation plus the 4 its listener
+/// trails the head (`BATCH_PROPAGATION` in `ant-p2p`).
+const CONNECT_FRESH_BLOCKS: u64 = 10 + 4;
+
 /// Read-only Gnosis views the chain-backed endpoints need. All amounts
 /// are PLUR/wei lower-128 bits (enough for any sane balance) returned as
 /// `u128`; the handlers stringify them into bee's bigint-as-string JSON.
@@ -77,6 +93,15 @@ pub trait ChainReader: Send + Sync {
     /// [`Self::batch_remaining_balance`].
     async fn batch_meta(&self, _batch_id: [u8; 32]) -> Result<BatchMetaView, String> {
         Err("batch_meta unsupported".to_string())
+    }
+    /// `PostageStamp.batchLastUpdatedBlockNumber` — the batch's creation
+    /// block, or its last dilute's. `POST /v0/storage/connect` compares
+    /// it with the head to tell a batch bought moments ago (still
+    /// propagating to the storers) from an older one. Defaulted to
+    /// "unsupported" like [`Self::batch_remaining_balance`]; the connect
+    /// route then fails (`502`) rather than guess the batch's age.
+    async fn batch_last_updated_block(&self, _batch_id: [u8; 32]) -> Result<u64, String> {
+        Err("batch_last_updated_block unsupported".to_string())
     }
     /// `PostageStamp.batchOwner` alone — the single view `/stamps` needs
     /// to confirm a batch is gone (zero owner) after its balance read
@@ -455,6 +480,11 @@ pub type WalletTxLock = std::sync::Arc<tokio::sync::Mutex<()>>;
 pub struct ChainContext {
     pub reader: std::sync::Arc<dyn ChainReader>,
     pub wallet_eth: [u8; 20],
+    /// The address the node signs stamps as, when it isn't
+    /// [`Self::wallet_eth`]: `antd --postage-owner-key` /
+    /// `STORAGE_STAMP_PRIVATE_KEY` (the legacy single-owner setup).
+    /// `None`: the wallet key signs stamps. See [`Self::stamp_owner`].
+    pub stamp_owner: Option<[u8; 20]>,
     pub chequebook: ChequebookSlot,
     pub chain_id: u64,
     /// Signer for the on-chain write endpoints. `None` → those endpoints
@@ -465,6 +495,15 @@ pub struct ChainContext {
     pub writes: WriteGate,
     /// Held across every wallet transaction; see [`WalletTxLock`].
     pub tx_lock: WalletTxLock,
+}
+
+impl ChainContext {
+    /// The address every stamp this node issues is signed by, so the
+    /// owner a batch must have on chain for those stamps to validate.
+    #[must_use]
+    pub fn stamp_owner(&self) -> [u8; 20] {
+        self.stamp_owner.unwrap_or(self.wallet_eth)
+    }
 }
 
 /// Write txs (approve + createBatch, topUp, transfer) must clear a
@@ -1163,9 +1202,15 @@ pub async fn topup_stamp(
 /// check keeps a margin ([`DILUTE_MARGIN_BLOCKS`] of storage rent off the
 /// balance, [`DILUTE_FLOOR_HEADROOM`] on the floor), since the
 /// transaction executes a few blocks after the read. A batch this
-/// node bought within the last few minutes that the chain read can't
-/// see yet (a lagging RPC backend) is checked against the node's own
-/// view of it instead of answering `404`.
+/// node bought (or connected) within the last few minutes that the
+/// chain read can't see yet (a lagging RPC backend) is checked against
+/// the node's own view of it instead of answering `404` — but only when
+/// the wallet also signs stamps ([`ChainContext::stamp_owner`] is
+/// `None`), since that view assumes the wallet owns the batch. With
+/// antd's legacy `--postage-owner-key`, a connected batch is owned by
+/// the stamp key, which `increaseDepth` (owner-only) would refuse from
+/// the wallet, so there the zero owner stands (`404`) until the chain
+/// read catches up.
 pub async fn dilute_stamp(
     State(handle): State<GatewayHandle>,
     Path((id, depth)): Path<(String, u8)>,
@@ -1190,12 +1235,20 @@ pub async fn dilute_stamp(
         Ok(m) => m,
         Err(r) => return r,
     };
-    // A zero owner is "not on chain", unless this node bought the batch
-    // moments ago: then the RPC backend that answered most likely
-    // hasn't seen the buy's block yet (the `/stamps` grace), and the
-    // node's own view stands in for it (the node wallet owns what it
-    // buys, and the view's depth follows each dilute).
-    let just_bought = if meta.owner == [0u8; 20] {
+    // A zero owner is "not on chain", unless this node bought (or
+    // connected) the batch moments ago: then the RPC backend that
+    // answered most likely hasn't seen its block yet (the `/stamps`
+    // grace), and the node's own view stands in for it, skipping the
+    // owner check. That is sound only when every batch the view can hold
+    // is the wallet's: the node's own buys always are, and connect
+    // adopts batches owned by the stamp key, which is the wallet unless
+    // antd runs with a separate `--postage-owner-key`. With that split
+    // key a just-connected batch is the stamp key's, and the wallet's
+    // `increaseDepth` would revert and burn the gas; the view can't tell
+    // a buy from a connect, so the split-key node takes no shortcut and
+    // the zero owner answers `404` (the view's depth follows each
+    // dilute).
+    let just_bought = if meta.owner == [0u8; 20] && chain.stamp_owner.is_none() {
         match crate::stamps::just_bought_batch(&handle, batch_id).await {
             Ok(v) => v,
             Err(r) => return r,
@@ -1938,10 +1991,24 @@ pub struct ConnectBody {
 /// `POST /v0/storage/connect {"batchId", "relay"?}` (ant extension): adopt
 /// a batch someone else paid for, such as a storage provider that bought it
 /// for this node (freedom-browser#1404's `swarm_addBatch`). It must be owned
-/// by this node's wallet and not have run out; it is then registered with
-/// its on-chain depth and bucket depth, so the node stamps with it, and,
-/// with `relay`, bound to that relay (relay upload mode, #345). Refuses web
-/// pages, like the spending routes.
+/// by the address this node signs stamps as ([`ChainContext::stamp_owner`]:
+/// its wallet, or antd's `--postage-owner-key`) and not have run out; it is
+/// then registered with its on-chain depth and bucket depth, so the node
+/// stamps with it, and, with `relay`, bound to that relay (relay upload
+/// mode, #345). Refuses web pages, like the spending routes.
+///
+/// A batch created (or diluted) fewer than [`CONNECT_FRESH_BLOCKS`]
+/// blocks before the head, and not already registered, is registered as
+/// just bought: `propagating` through the propagation window, as after
+/// the node's own buy. The answer's `relay` is the
+/// batch's binding after the call: the given one, or, without `relay` in
+/// the body, whatever binding the batch already had (`null`: direct push).
+///
+/// A malformed `relay` is refused (`400`) before anything is read or
+/// registered. A batch whose owner reads as zero is re-read for up to
+/// [`CONNECT_UNSEEN_REREADS`] × [`CONNECT_UNSEEN_DELAY`] before the route
+/// answers `404`: the provider usually calls this seconds after its buy
+/// landed, and the RPC backend that answers may not have that block yet.
 pub async fn storage_connect(
     State(handle): State<GatewayHandle>,
     body: Result<Json<ConnectBody>, axum::extract::rejection::JsonRejection>,
@@ -1958,56 +2025,123 @@ pub async fn storage_connect(
     else {
         return json_error(StatusCode::BAD_REQUEST, "invalid batchId");
     };
+    // Check the relay before touching the chain or the node: a batch
+    // registered without the relay it was meant for would upload by
+    // pushing directly, which a token-less node can't pay for.
+    if let Some(Err(e)) = body
+        .relay
+        .as_deref()
+        .map(ant_retrieval::relay_client::validate_relay_url)
+    {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
     let Some(chain) = handle.chain() else {
         if handle.chain_state().is_none() {
             return crate::error::chain_initializing();
         }
         return json_error(StatusCode::NOT_IMPLEMENTED, "no chain RPC configured");
     };
-    let read = tokio::time::timeout(CHAIN_RPC_TIMEOUT, async {
-        let meta = chain.reader.batch_meta(batch_id).await?;
-        let remaining = if meta.owner == [0u8; 20] {
-            0
-        } else {
-            chain.reader.batch_remaining_balance(batch_id).await?
-        };
-        Ok::<_, String>((meta, remaining))
-    })
-    .await;
-    let (meta, remaining) = match read {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            tracing::warn!(target: "ant_gateway", error = %e, "batch connect: chain read failed");
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "could not read the batch from the chain",
-            );
+    let mut rereads = 0;
+    let (meta, remaining, created) = loop {
+        let read = tokio::time::timeout(CHAIN_RPC_TIMEOUT, async {
+            let meta = chain.reader.batch_meta(batch_id).await?;
+            if meta.owner == [0u8; 20] {
+                return Ok::<_, String>((meta, 0, None));
+            }
+            let (remaining, updated, head) = tokio::try_join!(
+                chain.reader.batch_remaining_balance(batch_id),
+                chain.reader.batch_last_updated_block(batch_id),
+                chain.reader.block_number(),
+            )?;
+            Ok((meta, remaining, Some((updated, head))))
+        })
+        .await;
+        match read {
+            Ok(Ok((meta, _, _))) if meta.owner == [0u8; 20] => {
+                if rereads == CONNECT_UNSEEN_REREADS {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "batch not found on chain (still unseen after {}s; if it was \
+                             bought moments ago, retry once the chain node has its block)",
+                            (CONNECT_UNSEEN_DELAY * CONNECT_UNSEEN_REREADS).as_secs()
+                        ),
+                    );
+                }
+                rereads += 1;
+                tokio::time::sleep(CONNECT_UNSEEN_DELAY).await;
+            }
+            Ok(Ok(r)) => break r,
+            Ok(Err(e)) => {
+                tracing::warn!(target: "ant_gateway", error = %e, "batch connect: chain read failed");
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "could not read the batch from the chain",
+                );
+            }
+            Err(_) => {
+                return json_error(StatusCode::GATEWAY_TIMEOUT, "reading the batch timed out");
+            }
         }
-        Err(_) => return json_error(StatusCode::GATEWAY_TIMEOUT, "reading the batch timed out"),
     };
-    if meta.owner == [0u8; 20] {
-        return json_error(StatusCode::NOT_FOUND, "batch not found");
-    }
-    if meta.owner != chain.wallet_eth {
+    // The node's stamps validate only for a batch owned by the key that
+    // signs them: the wallet, or antd's legacy `--postage-owner-key`.
+    let stamp_owner = chain.stamp_owner();
+    if meta.owner != stamp_owner {
         return json_error(
             StatusCode::FORBIDDEN,
             format!(
                 "batch is owned by 0x{}, not this node (0x{})",
                 hex::encode(meta.owner),
-                hex::encode(chain.wallet_eth)
+                hex::encode(stamp_owner)
             ),
         );
     }
     if remaining == 0 {
         return json_error(StatusCode::GONE, "batch has expired");
     }
+    // The node's current view of the batch, if it already stamps with
+    // it: its relay binding, and whether this is a re-connect.
+    let known = {
+        let id = hex::encode(batch_id);
+        match crate::stamps::fetch_postage_list(&handle).await {
+            Ok(views) => views.into_iter().find(|v| {
+                v.batch_id
+                    .strip_prefix("0x")
+                    .unwrap_or(&v.batch_id)
+                    .eq_ignore_ascii_case(&id)
+            }),
+            Err(resp) => return resp,
+        }
+    };
+    // A batch bought moments ago (the usual case: a worker buys it, then
+    // the client connects it) hasn't reached the storers yet. Register it
+    // as bought at its creation block, like the node's own buy, so it
+    // reads unusable (`propagating`; uploads still go ahead) through the
+    // propagation window and a push's "not found on-chain" is waited out
+    // instead of failing. The window runs from registration, so it can
+    // outlast the real one by the block's age (under 70 s), and a batch
+    // diluted within the window reads as fresh too. A batch the node
+    // already stamps with is left alone: re-connecting it must not mark
+    // a batch in use unusable. A zero creation block next to a non-zero
+    // owner is a backend that hasn't caught up: fresh, as of the head.
+    let bought_at_block = match created {
+        Some((updated, head)) if known.is_none() => {
+            if updated == 0 {
+                Some(head)
+            } else {
+                (head.saturating_sub(updated) < CONNECT_FRESH_BLOCKS).then_some(updated)
+            }
+        }
+        _ => None,
+    };
     if let Err(resp) = register_batch_with(
         &handle,
         batch_id,
         meta.depth,
         meta.bucket_depth,
         meta.immutable,
-        None,
+        bought_at_block,
     )
     .await
     {
@@ -2026,24 +2160,41 @@ pub async fn storage_connect(
                 "node loop is no longer accepting commands",
             );
         }
+        // The batch is registered by now; every failure says so, so the
+        // caller retries the relay (`PUT /v0/storage/{batch}/relay` or this
+        // route again) rather than assuming nothing happened.
         match tokio::time::timeout(CHAIN_RPC_TIMEOUT, ack_rx).await {
             Ok(Ok(ControlAck::Ok { .. })) => {}
             Ok(Ok(ControlAck::Error { message })) => {
                 return json_error(
-                    StatusCode::BAD_REQUEST,
+                    crate::stamps::relay_error_status(&message),
                     format!("batch registered, but its relay was not set: {message}"),
                 );
             }
-            _ => return json_error(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer"),
+            Ok(Ok(other)) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("batch registered, but setting its relay got {other:?}"),
+                );
+            }
+            Ok(Err(_)) | Err(_) => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "batch registered, but the node did not answer setting its relay",
+                );
+            }
         }
     }
+    // Answer the batch's actual binding: without `relay` in the body an
+    // earlier one is kept, and the caller reads `null` as direct push.
+    let relay = body.relay.or_else(|| known.and_then(|v| v.relay));
     Json(serde_json::json!({
         "batchID": hex::encode(batch_id),
         "owner": hex::encode(meta.owner),
         "depth": meta.depth,
         "bucketDepth": meta.bucket_depth,
         "immutable": meta.immutable,
-        "relay": body.relay,
+        "relay": relay,
     }))
     .into_response()
 }
