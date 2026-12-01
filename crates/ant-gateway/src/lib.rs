@@ -1,10 +1,11 @@
 //! Bee-shaped HTTP gateway in front of `antd`.
 //!
-//! `ant-gateway` is the smallest cut of a bee-compatible HTTP surface
-//! that lets unmodified bee consumers (`bee-js`, `curl`, browser proxies)
-//! drive read-only browsing of Swarm mainnet content against `antd`.
-//! See [`PLAN.md`] Appendix C (compatibility contract) and Appendix D
-//! (Tier-A checklist) for the full scope.
+//! `ant-gateway` is a bee-compatible HTTP surface that lets unmodified
+//! bee consumers (`bee-js`, `curl`, browser proxies) browse and upload
+//! Swarm mainnet content against `antd`. It started as the Tier-A read
+//! path of [`PLAN.md`] Appendix C (compatibility contract) and Appendix D
+//! (Tier-A checklist); the crate README's "Bee-API drop-in status"
+//! table gives the status of each endpoint added since.
 //!
 //! # Surface
 //!
@@ -12,11 +13,18 @@
 //!   `/topology`.
 //! - Retrieval: `/bytes/{addr}`, `/chunks/{addr}`, `/bzz/{addr}`,
 //!   `/bzz/{addr}/{path}`.
-//! - Stubs: `/wallet`, `/stamps`, `/chequebook/address`,
-//!   `/chequebook/balance` — bee-shaped zero-balances so `bee-js` UIs
-//!   degrade cleanly.
+//! - Uploads: `POST /chunks`, `POST /bytes`, `POST /bzz`, plus
+//!   `/soc`, `/feeds`, `/tags`, `/pins`, `/stewardship`, `/envelope`
+//!   and `/grantee`.
+//! - Chain: `/wallet`, `/stamps` (reads plus buy / top-up / dilute) and
+//!   `/chequebook/{address,balance}` plus deposit / withdraw serve real
+//!   values read through the configured Gnosis RPC; on-chain writes need
+//!   an explicit RPC endpoint and a wallet key and answer `501` without
+//!   them.
+//! - Accounting: `/balances`, `/settlements`, `/consumed`.
+//! - Messaging: `/pss/send`, `/pss/subscribe`, `/gsoc/subscribe`.
 //! - Catch-all `501 {code:501, message:"not implemented in ant"}` for
-//!   anything else.
+//!   any path without a route.
 //!
 //! All response bodies follow bee's `jsonhttp` shape: success bodies
 //! use the bee field names verbatim, errors are `{code, message}`. The

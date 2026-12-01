@@ -311,7 +311,7 @@ cargo build --release -p antd
 # headless deployments (no HTTP, only the antctl UDS)
 ./target/release/antd --data-dir /tmp/ant-smoke --no-http-api
 
-# enable upload endpoints (POST /chunks, POST /bzz)
+# enable upload endpoints (POST /chunks, /bytes, /bzz, plus SOC and feed writes)
 ./target/release/antd --data-dir /tmp/ant-smoke \
   --gnosis-rpc-url    https://gnosis-mainnet.g.alchemy.com/v2/<key> \
   --postage-batch     0x<32-byte batch id> \
