@@ -340,18 +340,15 @@ pub fn build(handle: GatewayHandle) -> Router {
 /// relayed uploads, `POST /v0/relay/durability` for what became of them
 /// (#347) and `/health`, nothing else. The node's wallet,
 /// chequebook, stamp and pin routes stay on the private API and are never
-/// reachable on the public relay address. There's no `Host` check: no
-/// route here acts on ambient authority, every chunk carries its own
-/// owner-signed stamp.
+/// reachable on the public relay address. There's no `Host` check and no
+/// WebSocket `Origin` check: no route here acts on ambient authority,
+/// every chunk carries its own owner-signed stamp, so a web page that
+/// signs its own stamps may use the relay from any origin, like any other
+/// client.
 pub fn build_relay(handle: GatewayHandle) -> Router {
-    let ws_origin =
-        middleware::from_fn_with_state(handle.clone(), crate::cors::websocket_origin_guard);
     Router::new()
         .route("/health", get(status::health))
-        .route(
-            "/chunks/stream",
-            get(chunk_stream::relay_chunk_stream).route_layer(ws_origin),
-        )
+        .route("/chunks/stream", get(chunk_stream::relay_chunk_stream))
         .route("/v0/relay/durability", post(relay_heal::durability_route))
         .fallback(relay::not_on_relay)
         .layer(middleware::from_fn(request_span))
