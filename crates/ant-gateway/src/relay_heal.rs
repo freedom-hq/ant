@@ -86,17 +86,22 @@ pub struct HealTiming {
     pub tick: Duration,
     /// How long verdicts are kept for durability queries.
     pub remember: Duration,
-    /// How long a chunk may wait for a conclusive read-back before it is
-    /// given up on. Held under half of `remember`, so a chunk still
-    /// queued never has its `pending` verdict forgotten.
+    /// How long a chunk may go on getting inconclusive read-backs before
+    /// it is given up on; a chunk only waiting its turn (a backlog, a
+    /// relay down) is still read back. Held under half of `remember`, so a
+    /// chunk the heal keeps failing to reach is given up on before its
+    /// `pending` verdict is forgotten; a backlog longer than `remember`
+    /// can still outlive it, and the chunk then answers `unknown` until it
+    /// settles.
     pub max_wait: Duration,
     /// The queue's size on disk past which chunks are not checked.
     pub max_queue_bytes: u64,
     /// The most verdicts held in memory, counted separately for queued
     /// chunks (`pending`: past it, new chunks are skipped) and settled ones
     /// (`durable`/`missing`: past it, the oldest are forgotten early).
-    /// Measured at about 150 bytes a verdict, so the default 512Ki holds
-    /// both, full, in about 160 MB whatever the relay's rate.
+    /// Measured at the default 512Ki: both maps full, after 4M chunks went
+    /// through, take about 180 MB, and stay under 200 MB whatever the
+    /// relay's rate.
     pub max_verdicts: usize,
 }
 
@@ -220,7 +225,8 @@ pub struct HealStatus {
     pub queued_chunks: u64,
     /// Their size on disk.
     pub queued_bytes: u64,
-    /// Chunks pushed but not checked: the queue was full.
+    /// Chunks pushed but not checked: the queue was full (on disk, in
+    /// memory, or the writer's channel), or writing them to it failed.
     pub skipped: u64,
     /// Read-backs that couldn't run (no peers, a timeout); their chunks
     /// were tried again later.
@@ -360,7 +366,8 @@ impl std::fmt::Debug for RelayHeal {
 impl RelayHeal {
     /// Open the queue in `dir`, creating it, and pick up what a previous
     /// run left there: open segments are closed, and every queued chunk
-    /// is pending again.
+    /// is pending again (up to [`HealTiming::max_verdicts`]; past it a
+    /// chunk is still healed but answers `unknown` until it settles).
     pub fn open(dir: impl Into<PathBuf>, mut timing: HealTiming) -> Result<Arc<Self>, HealError> {
         let dir = dir.into();
         // A chunk is (re)queued at most a window before its segment's wait
@@ -583,7 +590,12 @@ impl RelayHeal {
             bytes: counted,
             ..
         } = seg;
-        let flushed = file.into_inner().map(drop);
+        // Take the writer apart now, so it doesn't retry the flush on drop
+        // after the file was measured.
+        let flushed = file
+            .into_inner()
+            .map(drop)
+            .map_err(std::io::IntoInnerError::into_error);
         if let Err(e) = &flushed {
             tracing::warn!(target: "ant_gateway", error = %e, "relay heal: queue flush failed");
         }
@@ -713,30 +725,27 @@ impl RelayHeal {
             }
         };
         let records = decode_segment(&bytes);
-        if expired {
-            tracing::warn!(target: "ant_gateway", chunks = records.len(), "relay heal: no conclusive read-back in time; giving up on these chunks");
-            self.expired
-                .fetch_add(records.len() as u64, Ordering::Relaxed);
-            let mut verdicts = self.verdicts.lock().expect("heal lock");
-            for r in &records {
-                verdicts.clear_pending(&r.address);
-            }
-            drop(verdicts);
-            self.remove_segment(path, &bytes, records.len());
+        if records.is_empty() {
+            // A segment a crash left before its first record.
+            self.remove_segment(path, &bytes, 0);
             return true;
         }
         let addresses: Vec<[u8; 32]> = records.iter().map(|r| r.address).collect();
 
         let (missing, checked) = read_back(commands, &addresses).await;
-        if checked < records.len() {
+        let (done, rest) = records.split_at(checked);
+        // Only chunks a read-back couldn't reach expire: a segment that
+        // merely waited (a relay down, a backlog) is still read back.
+        let expire_rest =
+            !rest.is_empty() && unix_ms().saturating_sub(seg.since_ms) > ms(self.timing.max_wait);
+        if !rest.is_empty() {
             self.inconclusive.fetch_add(1, Ordering::Relaxed);
             tracing::info!(target: "ant_gateway", chunks = records.len(), checked, "relay heal: read-back inconclusive; trying the rest again later");
         }
-        if checked == 0 {
+        if done.is_empty() && !expire_rest {
             self.reschedule(path, seg);
             return false;
         }
-        let (done, rest) = records.split_at(checked);
 
         let now = unix_ms();
         let mut again = Vec::new();
@@ -769,8 +778,15 @@ impl RelayHeal {
             );
         }
 
-        // The rest keeps its round and its wait: it had no answer yet.
-        if !rest.is_empty() {
+        if expire_rest {
+            tracing::warn!(target: "ant_gateway", chunks = rest.len(), "relay heal: no conclusive read-back in time; giving up on these chunks");
+            self.expired.fetch_add(rest.len() as u64, Ordering::Relaxed);
+            let mut verdicts = self.verdicts.lock().expect("heal lock");
+            for r in rest {
+                verdicts.clear_pending(&r.address);
+            }
+        } else if !rest.is_empty() {
+            // The rest keeps its round and its wait: it had no answer yet.
             let later = now + ms(self.timing.retry);
             self.requeue(
                 later,
@@ -1691,6 +1707,43 @@ mod tests {
         let verifies = node.verifies.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(node.verifies.load(Ordering::SeqCst), verifies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_only_waited_is_still_read_back() {
+        let dir = temp_dir("waited");
+        // Queued long ago, longer than `max_wait`, by a relay that was
+        // down since; and an empty segment a crash left.
+        let mut seg = SEGMENT_MAGIC.to_vec();
+        record(6, ChunkKind::Cac).encode(&mut seg);
+        std::fs::write(dir.join(segment_name(1, 0, 1, 1)), &seg).unwrap();
+        std::fs::write(dir.join(segment_name(1, 0, 2, 1)), SEGMENT_MAGIC).unwrap();
+        std::fs::write(dir.join("w3.open"), b"").unwrap();
+        let mut timing = fast();
+        timing.max_wait = Duration::from_millis(1);
+        let heal = RelayHeal::open(&dir, timing).unwrap();
+        let (commands, _node) = fake_node(&[]);
+        tokio::spawn(heal.clone().run(commands));
+        wait_for(&heal, &[[6; 32]], Durability::Durable).await;
+        for _ in 0..100 {
+            if std::fs::read_dir(&dir).unwrap().next().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        let st = heal.status();
+        assert_eq!(
+            (
+                st.expired,
+                st.inconclusive,
+                st.queued_chunks,
+                st.queued_bytes
+            ),
+            (0, 0, 0, 0)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
