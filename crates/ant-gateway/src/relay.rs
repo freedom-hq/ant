@@ -23,6 +23,24 @@
 //! batch. Each batch has a token-bucket rate limit and a per-UTC-day chunk
 //! quota, and its pushes are counted for the operator
 //! (`GET /v0/relay` on the node's private API).
+//!
+//! A chunk and its stamp travel the network together, so anyone who saw
+//! one (a neighbourhood storer, a plain `ws://` wire) could replay it to
+//! the relay and have the relay push and pay for it again, and spend the
+//! batch's rate and quota. The relay therefore remembers every chunk and
+//! stamp it admits (keyed on the chunk address and the signed stamp
+//! fields: batch, index and timestamp) and answers a repeat without a
+//! push: `OK` once the first push is stored, `BUSY` while it is still in
+//! flight. A failed push is forgotten, so the owner can retry it. To keep
+//! that memory bounded, a stamp is only admitted while its timestamp is
+//! within [`STAMP_MAX_AGE`] of the relay's clock (and at most
+//! [`STAMP_MAX_AHEAD`] ahead of it); a client with an older stamp re-signs
+//! it, which `sign_stamp_bytes` does for the same slot with a fresh
+//! timestamp. The memory holds at most [`REPLAY_MEMO_MAX`] entries (under
+//! 100 MB); when it is full, new chunks get `BUSY` until entries age
+//! out, rather than evicting one and reopening its replay. It is in
+//! memory only: after a restart, a stamp still inside the window can be
+//! replayed once more.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +57,19 @@ const BURST_SECS: f64 = 2.0;
 /// The largest batch depth we accept in an allowlist. Batches are
 /// created at 17 and above; anything past 40 is a typo.
 const MAX_DEPTH: u8 = 40;
+/// How old a stamp's timestamp may be when the relay admits it. Also
+/// how long the relay remembers an admitted chunk and stamp, so a
+/// replay is either remembered or too old.
+pub const STAMP_MAX_AGE: Duration = Duration::from_hours(1);
+/// How far ahead of the relay's clock a stamp's timestamp may be (clock
+/// skew).
+pub const STAMP_MAX_AHEAD: Duration = Duration::from_mins(5);
+/// Bound on the replay memory: one entry per chunk admitted within
+/// [`STAMP_MAX_AGE`]. One batch at the default 100 chunks/s fills about
+/// a third of it.
+pub const REPLAY_MEMO_MAX: usize = 1_000_000;
+/// How often expired replay-memory entries are swept out.
+const MEMO_SWEEP_EVERY: Duration = Duration::from_secs(10);
 
 /// Relay-wide defaults for batches whose entry doesn't set its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +108,13 @@ pub enum RelayReject {
     NotListed,
     /// The stamp doesn't validate against the listed batch.
     BadStamp(&'static str),
+    /// The stamp's timestamp is older than [`STAMP_MAX_AGE`] or more than
+    /// [`STAMP_MAX_AHEAD`] in the future; re-sign it.
+    StaleStamp,
+    /// The same chunk and stamp are being pushed already; retry shortly.
+    InFlight,
+    /// The replay memory is full; retry shortly.
+    Busy,
     /// Over the batch's rate; retry shortly.
     RateLimited,
     /// The batch's chunks for today are used up.
@@ -89,6 +127,9 @@ impl RelayReject {
         match self {
             Self::NotListed => "batch not accepted by this relay",
             Self::BadStamp(why) => why,
+            Self::StaleStamp => "stamp timestamp is too old or in the future, re-sign the chunk",
+            Self::InFlight => "this chunk and stamp are already being pushed, retry later",
+            Self::Busy => "relay is busy, retry later",
             Self::RateLimited => "relay rate limit for this batch, retry later",
             Self::QuotaUsed => "relay quota for this batch is used up for today",
         }
@@ -121,8 +162,92 @@ pub struct BatchUsage {
     pub bytes_pushed: u64,
     /// Chunks the relay admitted whose push failed.
     pub chunks_failed: u64,
-    /// Chunks refused for a bad stamp, the rate limit or the quota.
+    /// Chunks refused for a bad or stale stamp, the rate limit or the
+    /// quota.
     pub chunks_refused: u64,
+    /// Repeats of a chunk and stamp already pushed or in flight,
+    /// answered without another push (a client retry, or a replay).
+    pub chunks_repeated: u64,
+}
+
+/// A stamp [`RelayPolicy::check_stamp`] passed: its batch, the batch's
+/// entry, and the unix nanosecond the stamp ages out at.
+type CheckedStamp = ([u8; 32], RelayEntry, u64);
+
+/// Whether a remembered chunk and stamp's push is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Memo {
+    InFlight,
+    Pushed,
+}
+
+#[derive(Debug, Default)]
+struct RelayState {
+    batches: HashMap<[u8; 32], BatchState>,
+    /// Admitted chunks and stamps (see the module doc), with the unix
+    /// nanosecond their stamp ages out at.
+    memo: HashMap<[u8; 32], (Memo, u64)>,
+    next_sweep_ns: u64,
+}
+
+/// What [`RelayPolicy::admit`] decided for a chunk it accepts.
+#[derive(Debug)]
+pub enum Admission {
+    /// Push it, then [`RelayTicket::finish`] the ticket.
+    Push(RelayTicket),
+    /// The same chunk and stamp were pushed and stored a moment ago:
+    /// answer `OK` without pushing again.
+    AlreadyPushed,
+}
+
+/// An admitted chunk being pushed. Dropping it unfinished (the
+/// connection closed mid-push) forgets the chunk, so its owner can
+/// retry it.
+#[derive(Debug)]
+pub struct RelayTicket {
+    policy: Arc<RelayPolicy>,
+    batch: [u8; 32],
+    key: [u8; 32],
+    finished: bool,
+}
+
+impl RelayTicket {
+    #[must_use]
+    pub fn batch(&self) -> [u8; 32] {
+        self.batch
+    }
+
+    /// Count the push and remember the chunk as pushed, or forget it
+    /// if the push failed.
+    pub fn finish(mut self, bytes: usize, pushed: bool) {
+        self.finished = true;
+        let mut state = self.policy.state.lock().expect("relay lock");
+        if pushed {
+            if let Some(m) = state.memo.get_mut(&self.key) {
+                m.0 = Memo::Pushed;
+            }
+        } else {
+            state.memo.remove(&self.key);
+        }
+        if let Some(b) = state.batches.get_mut(&self.batch) {
+            if pushed {
+                b.usage.chunks_pushed += 1;
+                b.usage.bytes_pushed += bytes as u64;
+            } else {
+                b.usage.chunks_failed += 1;
+            }
+        }
+    }
+}
+
+impl Drop for RelayTicket {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Ok(mut state) = self.policy.state.lock() {
+                state.memo.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// The relay's policy and counters, shared by every relay connection.
@@ -131,7 +256,7 @@ pub struct RelayPolicy {
     path: PathBuf,
     limits: RelayLimits,
     allow: RwLock<Arc<Allowlist>>,
-    state: Mutex<HashMap<[u8; 32], BatchState>>,
+    state: Mutex<RelayState>,
     refused_unlisted: AtomicU64,
     reload_error: Mutex<Option<String>>,
 }
@@ -152,7 +277,7 @@ impl RelayPolicy {
             path,
             limits,
             allow: RwLock::new(Arc::new(allow)),
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(RelayState::default()),
             refused_unlisted: AtomicU64::new(0),
             reload_error: Mutex::new(None),
         })
@@ -194,43 +319,121 @@ impl RelayPolicy {
     }
 
     /// Admit a pre-signed chunk, or say why not. Admitted chunks count
-    /// towards the batch's rate and quota.
+    /// towards the batch's rate and quota; a repeat of one already
+    /// admitted doesn't.
     pub fn admit(
-        &self,
+        self: &Arc<Self>,
         address: &[u8; 32],
         stamp: &[u8; STAMP_SIZE],
-    ) -> Result<[u8; 32], RelayReject> {
-        self.admit_at(address, stamp, Instant::now(), unix_now())
+    ) -> Result<Admission, RelayReject> {
+        self.admit_at(address, stamp, Instant::now(), unix_now_ns())
     }
 
     fn admit_at(
-        &self,
+        self: &Arc<Self>,
         address: &[u8; 32],
         stamp: &[u8; STAMP_SIZE],
         now: Instant,
-        unix: u64,
-    ) -> Result<[u8; 32], RelayReject> {
-        let batch: [u8; 32] = stamp[..32].try_into().expect("stamp slice");
-        let allow = Arc::clone(&self.allow.read().expect("relay allowlist lock"));
-        let Some(entry) = allow.entries.get(&batch) else {
-            // Not counted per batch: an unlisted ID would grow the table.
-            self.refused_unlisted.fetch_add(1, Ordering::Relaxed);
-            return Err(RelayReject::NotListed);
+        unix_ns: u64,
+    ) -> Result<Admission, RelayReject> {
+        // The stamp checks (a signature recovery each) run before the
+        // state lock, which every relay connection shares.
+        let (batch, entry, expires_ns) = match self.check_stamp(address, stamp, unix_ns) {
+            Ok(checked) => checked,
+            Err((reject, None)) => return Err(reject),
+            Err((reject, Some(entry))) => {
+                let batch = stamp[..32].try_into().expect("stamp slice");
+                let mut state = self.state.lock().expect("relay lock");
+                self.batch_state(&mut state, batch, &entry, now, unix_ns)
+                    .usage
+                    .chunks_refused += 1;
+                return Err(reject);
+            }
         };
 
-        let mut states = self.state.lock().expect("relay lock");
-        let rate = entry
-            .chunks_per_second
-            .unwrap_or(self.limits.chunks_per_second);
-        let capacity = f64::from(rate) * BURST_SECS;
-        let state = states.entry(batch).or_insert_with(|| BatchState {
-            tokens: capacity,
-            refilled: now,
-            day: unix / 86_400,
-            today: 0,
-            usage: BatchUsage::default(),
-        });
+        let mut guard = self.state.lock().expect("relay lock");
+        let state = &mut *guard;
+        if unix_ns >= state.next_sweep_ns {
+            state.memo.retain(|_, (_, expires)| *expires > unix_ns);
+            state.next_sweep_ns = unix_ns.saturating_add(nanos(MEMO_SWEEP_EVERY));
+        }
+        let key = memo_key(address, stamp);
+        let seen = state
+            .memo
+            .get(&key)
+            .filter(|(_, expires)| *expires > unix_ns)
+            .map(|(m, _)| *m);
+        let memo_full = state.memo.len() >= REPLAY_MEMO_MAX;
+        let b = self.batch_state(state, batch, &entry, now, unix_ns);
+        match seen {
+            Some(Memo::Pushed) => {
+                b.usage.chunks_repeated += 1;
+                return Ok(Admission::AlreadyPushed);
+            }
+            Some(Memo::InFlight) => {
+                b.usage.chunks_repeated += 1;
+                return Err(RelayReject::InFlight);
+            }
+            None => {}
+        }
+        if memo_full {
+            b.usage.chunks_refused += 1;
+            return Err(RelayReject::Busy);
+        }
 
+        let day = unix_ns / NANOS_PER_DAY;
+        if b.day != day {
+            b.day = day;
+            b.today = 0;
+        }
+        let quota = entry.max_chunks_per_day.or(self.limits.max_chunks_per_day);
+        if quota.is_some_and(|q| b.today >= q) {
+            b.usage.chunks_refused += 1;
+            return Err(RelayReject::QuotaUsed);
+        }
+
+        let rate = f64::from(self.rate(&entry));
+        let elapsed = now.saturating_duration_since(b.refilled).as_secs_f64();
+        b.tokens = (b.tokens + elapsed * rate).min(rate * BURST_SECS);
+        b.refilled = now;
+        if b.tokens < 1.0 {
+            b.usage.chunks_refused += 1;
+            return Err(RelayReject::RateLimited);
+        }
+        b.tokens -= 1.0;
+        b.today += 1;
+        state.memo.insert(key, (Memo::InFlight, expires_ns));
+        Ok(Admission::Push(RelayTicket {
+            policy: Arc::clone(self),
+            batch,
+            key,
+            finished: false,
+        }))
+    }
+
+    /// The lock-free part of admission: the batch is listed, the stamp is
+    /// fresh, and it passes bee's check against the listed batch. Gives
+    /// the batch, its entry and when the stamp ages out (unix ns). A
+    /// refusal carries the entry when the batch is listed, so the caller
+    /// can count it against the batch.
+    fn check_stamp(
+        &self,
+        address: &[u8; 32],
+        stamp: &[u8; STAMP_SIZE],
+        unix_ns: u64,
+    ) -> Result<CheckedStamp, (RelayReject, Option<RelayEntry>)> {
+        let batch: [u8; 32] = stamp[..32].try_into().expect("stamp slice");
+        let allow = Arc::clone(&self.allow.read().expect("relay allowlist lock"));
+        let Some(entry) = allow.entries.get(&batch).cloned() else {
+            // Not counted per batch: an unlisted ID would grow the table.
+            self.refused_unlisted.fetch_add(1, Ordering::Relaxed);
+            return Err((RelayReject::NotListed, None));
+        };
+        let ts = u64::from_be_bytes(stamp[40..48].try_into().expect("stamp slice"));
+        let expires_ns = ts.saturating_add(nanos(STAMP_MAX_AGE));
+        if expires_ns <= unix_ns || ts > unix_ns.saturating_add(nanos(STAMP_MAX_AHEAD)) {
+            return Err((RelayReject::StaleStamp, Some(entry)));
+        }
         if let Err(e) = verify_stamp_owner(
             address,
             stamp,
@@ -238,43 +441,36 @@ impl RelayPolicy {
             entry.depth,
             entry.bucket_depth,
         ) {
-            state.usage.chunks_refused += 1;
-            return Err(RelayReject::BadStamp(stamp_reply(&e.to_string())));
+            return Err((
+                RelayReject::BadStamp(stamp_reply(&e.to_string())),
+                Some(entry),
+            ));
         }
-
-        if state.day != unix / 86_400 {
-            state.day = unix / 86_400;
-            state.today = 0;
-        }
-        let quota = entry.max_chunks_per_day.or(self.limits.max_chunks_per_day);
-        if quota.is_some_and(|q| state.today >= q) {
-            state.usage.chunks_refused += 1;
-            return Err(RelayReject::QuotaUsed);
-        }
-
-        let elapsed = now.saturating_duration_since(state.refilled).as_secs_f64();
-        state.tokens = (state.tokens + elapsed * f64::from(rate)).min(capacity);
-        state.refilled = now;
-        if state.tokens < 1.0 {
-            state.usage.chunks_refused += 1;
-            return Err(RelayReject::RateLimited);
-        }
-        state.tokens -= 1.0;
-        state.today += 1;
-        Ok(batch)
+        Ok((batch, entry, expires_ns))
     }
 
-    /// Count an admitted chunk's push.
-    pub fn record(&self, batch: &[u8; 32], bytes: usize, pushed: bool) {
-        let mut states = self.state.lock().expect("relay lock");
-        if let Some(state) = states.get_mut(batch) {
-            if pushed {
-                state.usage.chunks_pushed += 1;
-                state.usage.bytes_pushed += bytes as u64;
-            } else {
-                state.usage.chunks_failed += 1;
-            }
-        }
+    fn rate(&self, entry: &RelayEntry) -> u32 {
+        entry
+            .chunks_per_second
+            .unwrap_or(self.limits.chunks_per_second)
+    }
+
+    fn batch_state<'a>(
+        &self,
+        state: &'a mut RelayState,
+        batch: [u8; 32],
+        entry: &RelayEntry,
+        now: Instant,
+        unix_ns: u64,
+    ) -> &'a mut BatchState {
+        let capacity = f64::from(self.rate(entry)) * BURST_SECS;
+        state.batches.entry(batch).or_insert_with(|| BatchState {
+            tokens: capacity,
+            refilled: now,
+            day: unix_ns / NANOS_PER_DAY,
+            today: 0,
+            usage: BatchUsage::default(),
+        })
     }
 
     /// The allowlist's state and every batch's counters, for the
@@ -282,9 +478,10 @@ impl RelayPolicy {
     #[must_use]
     pub fn status(&self) -> RelayStatus {
         let allow = Arc::clone(&self.allow.read().expect("relay allowlist lock"));
-        let states = self.state.lock().expect("relay lock");
-        let today = unix_now() / 86_400;
-        let mut batches: Vec<RelayBatchStatus> = states
+        let state = self.state.lock().expect("relay lock");
+        let today = unix_now_ns() / NANOS_PER_DAY;
+        let mut batches: Vec<RelayBatchStatus> = state
+            .batches
             .iter()
             .map(|(id, s)| RelayBatchStatus {
                 batch_id: hex::encode(id),
@@ -306,6 +503,7 @@ impl RelayPolicy {
                 max_chunks_per_day: self.limits.max_chunks_per_day,
             },
             refused_unlisted: self.refused_unlisted.load(Ordering::Relaxed),
+            remembered: state.memo.len(),
             batches,
         }
     }
@@ -335,6 +533,9 @@ pub struct RelayStatus {
     pub limits: LimitsStatus,
     /// Chunks refused because their batch isn't listed.
     pub refused_unlisted: u64,
+    /// Chunks and stamps in the replay memory (at most
+    /// [`REPLAY_MEMO_MAX`]).
+    pub remembered: usize,
     /// Every batch the relay has seen a chunk for since it started.
     pub batches: Vec<RelayBatchStatus>,
 }
@@ -464,6 +665,28 @@ fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     bytes.try_into().ok()
 }
 
+const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The replay memory's key: the chunk address and the signed stamp
+/// fields (batch, index, timestamp). The signature is left out, so a
+/// re-encoded signature over the same fields is the same entry.
+fn memo_key(address: &[u8; 32], stamp: &[u8; STAMP_SIZE]) -> [u8; 32] {
+    let mut input = [0u8; 32 + 48];
+    input[..32].copy_from_slice(address);
+    input[32..].copy_from_slice(&stamp[..48]);
+    ant_crypto::keccak256(&input)
+}
+
+fn unix_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -477,7 +700,7 @@ mod tests {
 
     const DEPTH: u8 = 20;
     const BUCKET_DEPTH: u8 = 16;
-    const DAY: u64 = 86_400;
+    const DAY: u64 = NANOS_PER_DAY;
 
     struct Batch {
         id: [u8; 32],
@@ -501,6 +724,17 @@ mod tests {
         }
         fn stamp(&mut self, address: &[u8; 32]) -> [u8; STAMP_SIZE] {
             sign_stamp_bytes(&self.secret, &mut self.issuer, address).unwrap()
+        }
+        /// A stamp for `address` re-signed with timestamp `ts` (unix ns).
+        fn stamp_at(&mut self, address: &[u8; 32], ts: u64) -> [u8; STAMP_SIZE] {
+            let mut stamp = self.stamp(address);
+            stamp[40..48].copy_from_slice(&ts.to_be_bytes());
+            let index: [u8; 8] = stamp[32..40].try_into().unwrap();
+            let digest =
+                ant_postage::postage_sign_digest(address, &self.id, &index, &ts.to_be_bytes());
+            let sig = ant_crypto::sign_handshake_data(&self.secret, &digest).unwrap();
+            stamp[48..].copy_from_slice(&sig);
+            stamp
         }
         fn entry(&self) -> String {
             format!(
@@ -539,6 +773,22 @@ mod tests {
         max_chunks_per_day: None,
     };
 
+    /// Admit a chunk that must be pushed, and hand back its ticket.
+    fn ticket(policy: &Arc<RelayPolicy>, addr: &[u8; 32], stamp: &[u8; STAMP_SIZE]) -> RelayTicket {
+        match policy.admit(addr, stamp) {
+            Ok(Admission::Push(t)) => t,
+            other => panic!("not admitted for a push: {other:?}"),
+        }
+    }
+
+    /// The batch an admitted chunk is pushed under, its push stored.
+    fn pushes(policy: &Arc<RelayPolicy>, addr: &[u8; 32], stamp: &[u8; STAMP_SIZE]) -> [u8; 32] {
+        let t = ticket(policy, addr, stamp);
+        let batch = t.batch();
+        t.finish(4104, true);
+        batch
+    }
+
     #[test]
     fn admits_listed_owners_and_refuses_everything_else() {
         let dir = tmpdir("admit");
@@ -547,22 +797,24 @@ mod tests {
             &dir,
             &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
         );
-        let policy = RelayPolicy::load(&path, LIMITS).unwrap();
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
 
         // Both listed batches, on one connection, with their owners' stamps.
-        assert_eq!(policy.admit(&address(1), &a.stamp(&address(1))), Ok(a.id));
-        assert_eq!(policy.admit(&address(2), &b.stamp(&address(2))), Ok(b.id));
+        assert_eq!(pushes(&policy, &address(1), &a.stamp(&address(1))), a.id);
+        assert_eq!(pushes(&policy, &address(2), &b.stamp(&address(2))), b.id);
 
         // Another batch.
         assert_eq!(
-            policy.admit(&address(3), &unlisted.stamp(&address(3))),
-            Err(RelayReject::NotListed)
+            policy
+                .admit(&address(3), &unlisted.stamp(&address(3)))
+                .err(),
+            Some(RelayReject::NotListed)
         );
         // A listed batch ID signed by someone else.
         let mut forger = Batch::new(1);
         assert_eq!(
-            policy.admit(&address(4), &forger.stamp(&address(4))),
-            Err(RelayReject::BadStamp(
+            policy.admit(&address(4), &forger.stamp(&address(4))).err(),
+            Some(RelayReject::BadStamp(
                 "stamp is not signed by the batch owner"
             ))
         );
@@ -570,8 +822,8 @@ mod tests {
         let mut other = address(9);
         other[0] = 0xf0;
         assert_eq!(
-            policy.admit(&other, &a.stamp(&address(5))),
-            Err(RelayReject::BadStamp(
+            policy.admit(&other, &a.stamp(&address(5))).err(),
+            Some(RelayReject::BadStamp(
                 "stamp bucket does not match the chunk address"
             ))
         );
@@ -585,13 +837,13 @@ mod tests {
                 hex::encode(a.owner)
             ),
         );
-        let narrow = RelayPolicy::load(&shallow, LIMITS).unwrap();
+        let narrow = Arc::new(RelayPolicy::load(&shallow, LIMITS).unwrap());
         let addr = address(6);
         let mut stamp = a.stamp(&addr);
         stamp[36..40].copy_from_slice(&5u32.to_be_bytes()); // index 5 ≥ 2^(17-16)
         assert_eq!(
-            narrow.admit(&addr, &stamp),
-            Err(RelayReject::BadStamp(
+            narrow.admit(&addr, &stamp).err(),
+            Some(RelayReject::BadStamp(
                 "stamp index is out of range for the batch depth"
             ))
         );
@@ -617,12 +869,19 @@ mod tests {
             .entry()
             .replace(" }", r#", "chunksPerSecond": 2, "maxChunksPerDay": 6 }"#);
         let path = write(&dir, &format!(r#"{{ "batches": [ {entry} ] }}"#));
-        let policy = RelayPolicy::load(&path, LIMITS).unwrap();
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
         let t0 = Instant::now();
         let day0 = 100 * DAY;
+        // Each stamp signed at the moment it is presented.
         let mut admit = |n: u8, at: Duration, unix: u64| {
             let addr = address(n);
-            policy.admit_at(&addr, &a.stamp(&addr), t0 + at, unix)
+            let unix = unix + nanos(at);
+            policy
+                .admit_at(&addr, &a.stamp_at(&addr, unix), t0 + at, unix)
+                .map(|admission| match admission {
+                    Admission::Push(t) => t.finish(4104, true),
+                    Admission::AlreadyPushed => panic!("chunk {n} is new"),
+                })
         };
         // A burst of 2 s × 2 chunks/s, then the limit.
         for n in 0..4 {
@@ -650,10 +909,9 @@ mod tests {
         let dir = tmpdir("usage");
         let mut a = Batch::new(1);
         let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
-        let policy = RelayPolicy::load(&path, LIMITS).unwrap();
-        let batch = policy.admit(&address(1), &a.stamp(&address(1))).unwrap();
-        policy.record(&batch, 4104, true);
-        policy.record(&batch, 4104, false);
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        ticket(&policy, &address(1), &a.stamp(&address(1))).finish(4104, true);
+        ticket(&policy, &address(2), &a.stamp(&address(2))).finish(4104, false);
         let usage = policy.status().batches[0].usage;
         assert_eq!(
             usage,
@@ -662,6 +920,7 @@ mod tests {
                 bytes_pushed: 4104,
                 chunks_failed: 1,
                 chunks_refused: 0,
+                chunks_repeated: 0,
             }
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -672,7 +931,7 @@ mod tests {
         let dir = tmpdir("reload");
         let (mut a, mut b, c) = (Batch::new(1), Batch::new(2), Batch::new(3));
         let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
-        let policy = RelayPolicy::load(&path, LIMITS).unwrap();
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
         assert!(!policy.reload_if_changed().unwrap());
 
         // Swap a for b and c. The length changes, so the change is seen
@@ -683,8 +942,8 @@ mod tests {
         );
         assert!(policy.reload_if_changed().unwrap());
         assert_eq!(
-            policy.admit(&address(1), &a.stamp(&address(1))),
-            Err(RelayReject::NotListed)
+            policy.admit(&address(1), &a.stamp(&address(1))).err(),
+            Some(RelayReject::NotListed)
         );
         assert!(policy.admit(&address(2), &b.stamp(&address(2))).is_ok());
 
@@ -693,6 +952,159 @@ mod tests {
         assert!(policy.reload_if_changed().is_err());
         assert!(policy.admit(&address(3), &b.stamp(&address(3))).is_ok());
         assert!(policy.status().allowlist.reload_error.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// R1-F1: a chunk and stamp seen on the network, replayed, is pushed
+    /// once. Repeats cost no rate tokens and no quota, so they can't
+    /// lock the owner out of their own batch.
+    #[test]
+    fn a_replayed_chunk_and_stamp_is_pushed_once() {
+        let dir = tmpdir("replay");
+        let mut a = Batch::new(1);
+        // Room for 4 chunks today, and a burst of 2.
+        let entry = a
+            .entry()
+            .replace(" }", r#", "chunksPerSecond": 1, "maxChunksPerDay": 4 }"#);
+        let path = write(&dir, &format!(r#"{{ "batches": [ {entry} ] }}"#));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        let (addr, stamp) = (address(1), a.stamp(&address(1)));
+
+        // While the first push is in flight, a repeat is BUSY.
+        let first = ticket(&policy, &addr, &stamp);
+        for _ in 0..10 {
+            assert_eq!(
+                policy.admit(&addr, &stamp).err(),
+                Some(RelayReject::InFlight)
+            );
+        }
+        first.finish(4104, true);
+        // Once stored, a repeat is answered without a push.
+        for _ in 0..10 {
+            assert!(matches!(
+                policy.admit(&addr, &stamp),
+                Ok(Admission::AlreadyPushed)
+            ));
+        }
+        // The same signed fields under the other valid signature (s
+        // negated, recovery id flipped) are never pushed again: the
+        // memory is keyed on the signed fields, not the signature bytes.
+        let mut malleated = stamp;
+        let s_bytes: [u8; 32] = stamp[80..112].try_into().unwrap();
+        let s = Option::<k256::Scalar>::from(
+            <k256::Scalar as k256::elliptic_curve::PrimeField>::from_repr(s_bytes.into()),
+        )
+        .unwrap();
+        malleated[80..112].copy_from_slice(&(-s).to_bytes());
+        malleated[112] ^= 1;
+        assert!(!matches!(
+            policy.admit(&addr, &malleated),
+            Ok(Admission::Push(_))
+        ));
+        // The owner's next fresh chunk still has the rate and quota.
+        assert_eq!(pushes(&policy, &address(2), &a.stamp(&address(2))), a.id);
+        let usage = policy.status().batches[0].usage;
+        assert_eq!(usage.chunks_pushed, 2);
+        // The malleated signature is either refused or a repeat.
+        assert_eq!(usage.chunks_repeated + usage.chunks_refused, 21);
+        assert_eq!(policy.status().batches[0].chunks_today, 2);
+
+        // A failed push is forgotten, so the owner can retry it, and so is
+        // one whose connection closed mid-push (the ticket dropped).
+        let (addr3, stamp3) = (address(3), a.stamp(&address(3)));
+        std::thread::sleep(Duration::from_millis(1100)); // refill a token
+        ticket(&policy, &addr3, &stamp3).finish(4104, false);
+        std::thread::sleep(Duration::from_millis(1100));
+        drop(ticket(&policy, &addr3, &stamp3));
+        assert_eq!(policy.status().remembered, 2);
+        std::thread::sleep(Duration::from_millis(1100));
+        // Each retry of a forgotten chunk is a new admission: 4 used,
+        // 2 pushed, plus this one's failed and dropped attempts.
+        assert_eq!(
+            policy.admit(&addr3, &stamp3).err(),
+            Some(RelayReject::QuotaUsed)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The replay memory is bounded by refusing stamps older than
+    /// `STAMP_MAX_AGE` (or too far ahead), and forgetting entries as
+    /// their stamps age out.
+    #[test]
+    fn stale_stamps_are_refused_and_aged_out_entries_forgotten() {
+        let dir = tmpdir("stale");
+        let mut a = Batch::new(1);
+        let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        let t0 = Instant::now();
+        let now = 100 * DAY;
+        let addr = address(1);
+        let age = nanos(STAMP_MAX_AGE);
+        let ahead = nanos(STAMP_MAX_AHEAD);
+        for ts in [now - age, now + ahead + 1, 1] {
+            assert_eq!(
+                policy
+                    .admit_at(&addr, &a.stamp_at(&addr, ts), t0, now)
+                    .err(),
+                Some(RelayReject::StaleStamp),
+                "ts {ts}"
+            );
+        }
+        let stamp = a.stamp_at(&addr, now - age + 1);
+        match policy.admit_at(&addr, &stamp, t0, now) {
+            Ok(Admission::Push(t)) => t.finish(4104, true),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            policy.admit_at(&addr, &stamp, t0, now),
+            Ok(Admission::AlreadyPushed)
+        ));
+        assert_eq!(policy.status().remembered, 1);
+        // Once the stamp ages out, it is refused, and its entry swept.
+        let later = now + nanos(MEMO_SWEEP_EVERY);
+        assert_eq!(
+            policy.admit_at(&addr, &stamp, t0, later).err(),
+            Some(RelayReject::StaleStamp)
+        );
+        let fresh = a.stamp_at(&address(2), later);
+        let held = policy.admit_at(&address(2), &fresh, t0, later).unwrap();
+        // The new chunk only: the aged-out entry is gone.
+        assert_eq!(policy.status().remembered, 1);
+        drop(held);
+        assert_eq!(policy.status().batches[0].usage.chunks_refused, 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// R1-M1: the stamp check (a signature recovery) runs without the
+    /// state lock every relay connection shares.
+    #[test]
+    fn stamps_are_checked_without_the_state_lock() {
+        let dir = tmpdir("lockfree");
+        let mut a = Batch::new(1);
+        let mut forger = Batch::new(1);
+        let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        let (good, forged) = (a.stamp(&address(1)), forger.stamp(&address(2)));
+        let held = policy.state.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = Arc::clone(&policy);
+        std::thread::spawn(move || {
+            let now = unix_now_ns();
+            let ok = p.check_stamp(&address(1), &good, now).is_ok();
+            let refused = p.check_stamp(&address(2), &forged, now).err().map(|e| e.0);
+            tx.send((ok, refused)).unwrap();
+        });
+        let (ok, refused) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stamp check waited for the state lock");
+        assert!(ok);
+        assert_eq!(
+            refused,
+            Some(RelayReject::BadStamp(
+                "stamp is not signed by the batch owner"
+            ))
+        );
+        drop(held);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
