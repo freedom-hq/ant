@@ -12,14 +12,23 @@
 //! - Status: `/health`, `/readiness`, `/node`, `/addresses`, `/peers`,
 //!   `/topology`.
 //! - Retrieval: `/bytes/{addr}`, `/chunks/{addr}`, `/bzz/{addr}`,
-//!   `/bzz/{addr}/{path}`.
-//! - Uploads: `POST /chunks`, `POST /bytes`, `POST /bzz`, plus
-//!   `/soc`, `/feeds`, `/tags`, `/pins`, `/stewardship`, `/envelope`
-//!   and `/grantee`.
-//! - Chain: `/wallet`, `/stamps` (reads plus buy / top-up / dilute) and
-//!   `/chequebook/{address,balance}` plus deposit / withdraw serve real
-//!   values read through the configured Gnosis RPC; on-chain writes need
-//!   an explicit RPC endpoint and a wallet key and answer `501` without
+//!   `/bzz/{addr}/{path}`, plus the read side of `/soc` and `/feeds`.
+//! - Uploads: `POST /chunks`, `POST /bytes`, `POST /bzz`, `POST /soc`,
+//!   `POST /feeds`, and `POST /envelope` (stamp issuance for a chunk
+//!   uploaded elsewhere).
+//! - Node-side bookkeeping, read and write: `/tags` (list / create /
+//!   get / patch / delete), `/pins` (list / check / get / pin / unpin),
+//!   `/stewardship` (retrievability check, re-upload, per-batch stamp
+//!   coverage) and `/grantee` (create / get / patch).
+//! - Chain: `/wallet` and `/chequebook/{address,balance}` serve real
+//!   values read from Gnosis through antd's `--gnosis-rpc-url` when set,
+//!   else through its read-only fallback (`--gnosis-logs-rpc-url`, the
+//!   public Gnosis endpoint by default), so they work with no RPC
+//!   configured. `/stamps` lists
+//!   the batches this node has registered, with each batch's chain data
+//!   (balance, TTL) added from the same reader. On-chain writes (stamp
+//!   buy / top-up / dilute, chequebook deposit / withdraw) need an
+//!   explicit RPC endpoint and a wallet key and answer `501` without
 //!   them.
 //! - Accounting: `/balances`, `/settlements`, `/consumed`.
 //! - Messaging: `/pss/send`, `/pss/subscribe`, `/gsoc/subscribe`.
