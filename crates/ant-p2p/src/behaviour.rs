@@ -1461,8 +1461,8 @@ struct SwarmState {
     /// because a lagging RPC backend hasn't seen its `BatchCreated`
     /// block yet. Batches reloaded from disk at startup have no entry.
     runtime_registered: HashMap<[u8; 32], Instant>,
-    /// Batches registered right after this node bought them
-    /// (`RegisterBatch::bought_at_block`). Until [`BATCH_PROPAGATION`]
+    /// Batches registered right after this node bought them, or right
+    /// after they were bought for it (`RegisterBatch::bought_at_block`). Until [`BATCH_PROPAGATION`]
     /// has passed, such a batch is reported not usable, and a peer's
     /// "not found on-chain" is propagation lag rather than a phantom
     /// batch.
@@ -5658,10 +5658,12 @@ const PROPAGATION_REJECTION_GRACE: Duration = Duration::from_secs(30);
 /// the storers: one Gnosis block.
 const PROPAGATION_RETRY: Duration = Duration::from_secs(5);
 
-/// A batch this node registered right after buying it.
+/// A batch this node registered right after buying it, or right after
+/// someone else bought it for the node (the gateway's connect route).
 #[derive(Debug, Clone, Copy)]
 struct BoughtBatch {
-    /// The `createBatch` receipt's block, reported as `blockNumber`.
+    /// The `createBatch` receipt's block (a connected batch's creation
+    /// block), reported as `blockNumber`.
     block: u64,
     registered: Instant,
 }

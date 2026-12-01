@@ -31,7 +31,7 @@ struct FakeChain;
 #[async_trait]
 impl ChainReader for FakeChain {
     async fn block_number(&self) -> Result<u64, String> {
-        Ok(38_123_456)
+        Ok(FAKE_HEAD)
     }
     async fn current_price(&self) -> Result<u128, String> {
         Ok(24_000)
@@ -78,6 +78,18 @@ impl ChainReader for FakeChain {
             _ => Ok(1_000_000),
         }
     }
+    /// Every batch was created long before the head
+    /// ([`FakeChain::block_number`]), except [`FRESH_BATCH`]
+    /// ([`FRESH_BATCH_BLOCK`], 13 blocks back: still propagating) and
+    /// [`SETTLED_BATCH`] (14 back: just past bee's window).
+    async fn batch_last_updated_block(&self, batch_id: [u8; 32]) -> Result<u64, String> {
+        match batch_id {
+            FRESH_BATCH => Ok(FRESH_BATCH_BLOCK),
+            SETTLED_BATCH => Ok(FAKE_HEAD - 14),
+            UNSYNCED_BATCH => Ok(0),
+            _ => Ok(30_000_000),
+        }
+    }
     /// [`FAKE_MIN_BALANCE`]: the `1_000_000` left on a batch covers a
     /// dilute of up to two levels (`250_000` per chunk, `178_000` once
     /// the gateway takes 12 blocks of payout at `24_000` off), not three.
@@ -85,6 +97,17 @@ impl ChainReader for FakeChain {
         Ok(FAKE_MIN_BALANCE)
     }
 }
+
+/// [`FakeChain`]'s head block.
+const FAKE_HEAD: u64 = 38_123_456;
+/// A batch created [`FRESH_BATCH_BLOCK`], 13 blocks before the head.
+const FRESH_BATCH: [u8; 32] = [0xF5; 32];
+const FRESH_BATCH_BLOCK: u64 = FAKE_HEAD - 13;
+/// A batch created 14 blocks before the head.
+const SETTLED_BATCH: [u8; 32] = [0x5D; 32];
+/// A batch whose owner reads but whose creation block reads `0`: the
+/// backend answering that call hasn't caught up with its block yet.
+const UNSYNCED_BATCH: [u8; 32] = [0x05; 32];
 
 /// [`FakeChain`]'s `minimumInitialBalancePerChunk`.
 const FAKE_MIN_BALANCE: u128 = 150_000;
@@ -105,6 +128,7 @@ fn chain_ctx(chequebook: Option<[u8; 20]>) -> Arc<ChainContext> {
     Arc::new(ChainContext {
         reader: Arc::new(FakeChain),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(chequebook),
         chain_id: 100,
         writer: None,
@@ -145,6 +169,7 @@ fn chain_ctx_rw(chequebook: Option<[u8; 20]>) -> Arc<ChainContext> {
     Arc::new(ChainContext {
         reader: Arc::new(FakeChain),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(chequebook),
         chain_id: 100,
         writer: Some(Arc::new(FakeWriter)),
@@ -716,6 +741,7 @@ async fn deposit_rereads_a_short_balance_before_refusing() {
         let ctx = Arc::new(ChainContext {
             reader: reader.clone(),
             wallet_eth: [0x11; 20],
+            stamp_owner: None,
             chequebook: ChequebookSlot::new(Some([0xCD; 20])),
             chain_id: 100,
             writer: Some(writer.clone()),
@@ -872,6 +898,7 @@ async fn dilute_fails_when_the_minimum_read_fails() {
     let ctx = Arc::new(ChainContext {
         reader: Arc::new(NoMinimumReads),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(None),
         chain_id: 100,
         writer: Some(writer.clone()),
@@ -922,6 +949,7 @@ async fn dilute_fails_when_the_batch_read_fails() {
     let ctx = Arc::new(ChainContext {
         reader: Arc::new(NoBatchReads),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(None),
         chain_id: 100,
         writer: Some(writer.clone()),
@@ -971,6 +999,7 @@ async fn dilute_fails_when_the_balance_read_fails() {
     let ctx = Arc::new(ChainContext {
         reader: Arc::new(NoBalanceReads),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(None),
         chain_id: 100,
         writer: Some(writer.clone()),
@@ -1304,6 +1333,7 @@ fn funding_ctx_with_chequebook(
     Arc::new(ChainContext {
         reader: Arc::new(FakeChain),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(chequebook),
         chain_id: 100,
         writer: Some(writer),
@@ -2288,6 +2318,7 @@ async fn a_chain_read_502_body_carries_no_url() {
     let ctx = Arc::new(ChainContext {
         reader: Arc::new(UrlQuotingChain),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(None),
         chain_id: 100,
         writer: None,
@@ -2308,6 +2339,7 @@ async fn a_chain_write_502_body_carries_no_url() {
     let ctx = Arc::new(ChainContext {
         reader: Arc::new(FakeChain),
         wallet_eth: [0x11; 20],
+        stamp_owner: None,
         chequebook: ChequebookSlot::new(None),
         chain_id: 100,
         writer: Some(Arc::new(UrlQuotingWriter)),
@@ -2335,6 +2367,7 @@ async fn a_real_rpc_failure_502_body_carries_no_url() {
         None,
         ant_chain::GNOSIS_POSTAGE_STAMP.into(),
         [0x11; 20],
+        None,
         None,
         100,
         None,
@@ -2437,6 +2470,7 @@ async fn batch_writes_read_only_the_owner_and_depth() {
         None,
         ant_chain::GNOSIS_POSTAGE_STAMP.into(),
         [0x11; 20],
+        None,
         None,
         100,
         Some([0x42; 32]),
@@ -2632,6 +2666,9 @@ async fn storage_connect_waits_for_a_lagging_backend_to_see_a_fresh_batch() {
         async fn batch_remaining_balance(&self, id: [u8; 32]) -> Result<u128, String> {
             FakeChain.batch_remaining_balance(id).await
         }
+        async fn batch_last_updated_block(&self, id: [u8; 32]) -> Result<u64, String> {
+            FakeChain.batch_last_updated_block(id).await
+        }
     }
     let ours = [0xA5u8; 32];
     let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(ours));
@@ -2648,6 +2685,7 @@ async fn storage_connect_waits_for_a_lagging_backend_to_see_a_fresh_batch() {
         let ctx = Arc::new(ChainContext {
             reader: reader.clone(),
             wallet_eth: [0x11; 20],
+            stamp_owner: None,
             chequebook: ChequebookSlot::new(None),
             chain_id: 100,
             writer: None,
@@ -2663,5 +2701,122 @@ async fn storage_connect_waits_for_a_lagging_backend_to_see_a_fresh_batch() {
             registered,
             "unseen {unseen}"
         );
+    }
+}
+
+/// A batch created inside bee's propagation window (fewer than 14 blocks
+/// before the head) is registered as just bought, at its creation block,
+/// so the node reports it unusable and waits out storers' "not found
+/// on-chain"; one created earlier is registered as an ordinary batch, and
+/// so is a fresh one the node already stamps with (a re-connect must not
+/// mark a batch in use unusable).
+#[tokio::test]
+async fn storage_connect_registers_a_fresh_batch_as_just_bought() {
+    for (id, want) in [
+        (FRESH_BATCH, Some(FRESH_BATCH_BLOCK)),
+        (SETTLED_BATCH, None),
+        ([0xA5u8; 32], None),
+        // A creation block the backend can't report yet: fresh.
+        (UNSYNCED_BATCH, Some(FAKE_HEAD)),
+    ] {
+        let (router, seen) =
+            status_router_recording_registrations(snapshot_with_one_peer(), chain_ctx(None));
+        let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(id));
+        let (status, json) = connect(router, &body, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(id, FAKE_BATCH_DEPTH, true, want)],
+            "{}",
+            hex::encode(id)
+        );
+    }
+
+    let (router, seen) = status_router_with_postage(
+        snapshot_with_one_peer(),
+        chain_ctx(None),
+        vec![ant_control::PostageStatusView {
+            enabled: true,
+            usable: true,
+            batch_id: format!("0x{}", hex::encode(FRESH_BATCH)),
+            batch_depth: FAKE_BATCH_DEPTH,
+            bucket_depth: 16,
+            ..Default::default()
+        }],
+    );
+    let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(FRESH_BATCH));
+    let (status, json) = connect(router, &body, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(FRESH_BATCH, FAKE_BATCH_DEPTH, true, None)]
+    );
+}
+
+/// With antd's legacy `--postage-owner-key`, stamps are signed by that
+/// key, not the wallet: a batch it owns is adopted, and one the wallet
+/// owns is refused, naming the stamp key, since its stamps would never
+/// validate.
+#[tokio::test]
+async fn storage_connect_checks_the_owner_against_the_stamp_key() {
+    let ctx = || {
+        Arc::new(ChainContext {
+            reader: Arc::new(FakeChain),
+            wallet_eth: [0x11; 20],
+            // [`FOREIGN_BATCH`]'s owner.
+            stamp_owner: Some([0x22; 20]),
+            chequebook: ChequebookSlot::new(None),
+            chain_id: 100,
+            writer: None,
+            writes: WriteGate::default(),
+            tx_lock: WalletTxLock::default(),
+        })
+    };
+    let (router, seen) = status_router_recording_registrations(snapshot_with_one_peer(), ctx());
+    let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(FOREIGN_BATCH));
+    let (status, json) = connect(router, &body, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["owner"], hex::encode([0x22u8; 20]));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    let wallets = [0xA5u8; 32];
+    let (router, seen) = status_router_recording_registrations(snapshot_with_one_peer(), ctx());
+    let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(wallets));
+    let (status, json) = connect(router, &body, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+    let msg = json["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains(&format!("not this node (0x{})", hex::encode([0x22u8; 20]))),
+        "{json}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Re-connecting a batch without `relay` keeps the binding it already
+/// has, and the answer reports that binding rather than `null` (which a
+/// caller reads as direct push); a batch with no binding reports `null`.
+#[tokio::test]
+async fn storage_connect_answers_the_batchs_actual_relay() {
+    let bound = [0xA5u8; 32];
+    let unbound = [0xA6u8; 32];
+    let relay = "wss://relay.example/chunks/stream";
+    let view = |id: [u8; 32], relay: Option<&str>| ant_control::PostageStatusView {
+        enabled: true,
+        batch_id: format!("0x{}", hex::encode(id)),
+        batch_depth: FAKE_BATCH_DEPTH,
+        bucket_depth: 16,
+        relay: relay.map(str::to_string),
+        ..Default::default()
+    };
+    for (id, want) in [(bound, Value::from(relay)), (unbound, Value::Null)] {
+        let (router, _) = status_router_with_postage(
+            snapshot_with_one_peer(),
+            chain_ctx(None),
+            vec![view(bound, Some(relay)), view(unbound, None)],
+        );
+        let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(id));
+        let (status, json) = connect(router, &body, &[]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["relay"], want, "{}", hex::encode(id));
     }
 }

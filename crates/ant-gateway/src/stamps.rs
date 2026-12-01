@@ -23,7 +23,9 @@
 //! the bought batch shows up here at once. It reads `usable: false`
 //! (with `exists: true` and a positive `batchTTL`) for bee's
 //! confirmation window, about 70 s, until the storers have synced its
-//! creation block; see `BATCH_PROPAGATION` in `ant-p2p`.
+//! creation block; see `BATCH_PROPAGATION` in `ant-p2p`. So does a batch
+//! someone else bought for the node moments before `POST
+//! /v0/storage/connect` adopted it.
 
 use std::time::Duration;
 
@@ -188,7 +190,9 @@ impl StampEntry {
 /// Returns `Err(response)` already shaped as an HTTP error when the
 /// node loop is gone or replies unexpectedly.
 #[allow(clippy::result_large_err)]
-async fn fetch_postage_list(handle: &GatewayHandle) -> Result<Vec<PostageStatusView>, Response> {
+pub(crate) async fn fetch_postage_list(
+    handle: &GatewayHandle,
+) -> Result<Vec<PostageStatusView>, Response> {
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
     if handle
         .commands
@@ -273,12 +277,16 @@ fn within_fresh_grace(registered_secs_ago: Option<u64>) -> bool {
     registered_secs_ago.is_some_and(|age| age < FRESH_BATCH_GRACE.as_secs())
 }
 
-/// The node's own view of `batch_id` when this node bought it itself
-/// (the buy's block is known) within [`FRESH_BATCH_GRACE`]; `None`
-/// otherwise. A write route that reads such a batch's owner as zero is
-/// most likely talking to an RPC backend that hasn't seen the buy's
-/// block yet, and can trust this view (the node wallet owns every batch
-/// it buys; its depth follows each dilute) instead. A failed postage-list
+/// The node's own view of `batch_id` when this node bought it itself,
+/// or connected it moments after someone else bought it for the node
+/// (`POST /v0/storage/connect`), so its creation block is known, within
+/// [`FRESH_BATCH_GRACE`]; `None` otherwise. A write route that reads
+/// such a batch's owner as zero is most likely talking to an RPC backend
+/// that hasn't seen the batch's block yet, and can trust this view (the
+/// node wallet owns every batch it buys, and connect only adopts batches
+/// the node's stamp key owns, which is the wallet unless antd runs with
+/// a legacy `--postage-owner-key`; its depth follows each dilute)
+/// instead. A failed postage-list
 /// request is the error response, not `None`.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn just_bought_batch(

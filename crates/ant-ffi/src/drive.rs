@@ -1549,7 +1549,9 @@ fn spawn_confirm_unverified(h: &AntHandle, chain: ant_chain::ChainClient) {
 /// Register a batch with the running node. `bought_at_block` is the
 /// `createBatch` receipt's block for a batch this node just bought (the
 /// node then holds it back as `usable: false` until the storers have
-/// synced it), and `None` for a batch connected or rediscovered.
+/// synced it), and `None` for a batch connected or rediscovered. (The
+/// gateway's `POST /v0/storage/connect` passes a fresh connected batch's
+/// creation block; `ant_storage_connect_batch` doesn't.)
 async fn register_batch(
     cmd_tx: &mpsc::Sender<ControlCommand>,
     batch_id: [u8; 32],
