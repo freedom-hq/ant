@@ -76,8 +76,12 @@
 //! bucket depth, then the batch's rate (`BUSY`) and daily quota
 //! (`UNAVAILABLE`). A repeat of a chunk and stamp the relay already
 //! pushed is answered `OK` without another push (`BUSY` while the first
-//! push is in flight), so a replay costs the relay nothing. Pushes are
-//! counted per batch for `GET /v0/relay`.
+//! push is in flight, and for [`crate::relay::FAILED_HOLD`] after it
+//! failed, then it is pushed again), so a replay costs the relay nothing.
+//! Another body under an address and stamp already admitted (an older or
+//! newer update of the same SOC) is `BAD_REQUEST`: re-sign it with a
+//! fresh stamp and send it again. Pushes are counted per batch for
+//! `GET /v0/relay`.
 //!
 //! # Legacy upload-only framing
 //!
@@ -844,10 +848,11 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
 /// The relay's stamp rule: a pre-signed stamp is required, and the relay
 /// policy admits it (listed batch, a fresh stamp, bee's full stamp
 /// check, not a repeat, rate and quota). A refusal over the rate, of a
-/// repeat still in flight or with the replay memory full is `BUSY`
+/// repeat still in flight, of a repeat whose push failed within
+/// [`crate::relay::FAILED_HOLD`] or with the replay memory full is `BUSY`
 /// (retry shortly), over the daily quota `UNAVAILABLE`; a stamp already
 /// used for other data at the address (another SOC body) is
-/// `BAD_REQUEST`.
+/// `BAD_REQUEST` (re-sign the chunk and send it again).
 fn relay_stamp(
     policy: &Arc<RelayPolicy>,
     req: &pb::PutRequest,
