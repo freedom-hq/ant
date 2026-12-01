@@ -4724,31 +4724,36 @@ fn handle_control_command(
             relay,
             ack,
         } => {
-            let reply = match upload {
-                None => Err("cannot set a relay: node has no upload runtime".to_string()),
-                Some(rt) => {
-                    let known = match rt.issuers.lock() {
-                        Ok(g) => g.contains_key(&batch_id),
-                        Err(p) => p.into_inner().contains_key(&batch_id),
-                    };
-                    if known {
-                        state.relays.set(batch_id, relay.as_deref())
-                    } else {
-                        Err(format!(
-                            "batch 0x{} is not registered",
-                            hex::encode(batch_id)
-                        ))
-                    }
-                }
+            let known = upload.as_ref().map(|rt| match rt.issuers.lock() {
+                Ok(g) => g.contains_key(&batch_id),
+                Err(p) => p.into_inner().contains_key(&batch_id),
+            });
+            let refused = match known {
+                None => Some("cannot set a relay: node has no upload runtime".to_string()),
+                Some(false) => Some(format!(
+                    "batch 0x{} is not registered",
+                    hex::encode(batch_id)
+                )),
+                Some(true) => None,
             };
-            let _ = ack.send(match reply {
-                Ok(()) => {
-                    info!(target: "ant_p2p", batch = %hex::encode(batch_id), relay = ?relay, "batch relay set");
-                    ControlAck::Ok {
-                        message: relay.map_or_else(|| "pushed directly".into(), |r| format!("uploads through {r}")),
+            if let Some(message) = refused {
+                let _ = ack.send(ControlAck::Error { message });
+                return;
+            }
+            // Saving writes `relays.json`; keep that file I/O off the
+            // swarm loop.
+            let relays = state.relays.clone();
+            tokio::task::spawn_blocking(move || {
+                let reply = relays.set(batch_id, relay.as_deref());
+                let _ = ack.send(match reply {
+                    Ok(()) => {
+                        info!(target: "ant_p2p", batch = %hex::encode(batch_id), relay = ?relay, "batch relay set");
+                        ControlAck::Ok {
+                            message: relay.map_or_else(|| "pushed directly".into(), |r| format!("uploads through {r}")),
+                        }
                     }
-                }
-                Err(message) => ControlAck::Error { message },
+                    Err(message) => ControlAck::Error { message },
+                });
             });
         }
         ControlCommand::RegisterBatch {

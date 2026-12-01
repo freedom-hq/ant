@@ -7,7 +7,9 @@
 //! pushsync, so this node needs no chequebook and no tokens.
 //!
 //! - One WebSocket per relay, opened on first use and re-opened after it
-//!   drops; replies are matched to requests by chunk address.
+//!   drops, goes silent ([`RelayTiming::idle_timeout`]) or leaves a chunk
+//!   unanswered past [`RelayTiming::reply_timeout`]. Replies are matched to
+//!   requests by chunk address, with one request per address in flight.
 //! - `BUSY`, other errors and connection failures are retried with backoff
 //!   ([`RelayTiming`]); a refusal (`BAD_REQUEST`, `UNAVAILABLE`: unlisted
 //!   batch, bad stamp, quota used up) is not.
@@ -18,15 +20,15 @@
 //! Which batch uses which relay is kept in `<postage dir>/relays.json`
 //! ([`RelayRoutes`]), next to the batches' issuer files.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use prost::Message as _;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{header::SEC_WEBSOCKET_PROTOCOL, HeaderValue, Uri};
 use tokio_tungstenite::tungstenite::Message;
@@ -59,8 +61,17 @@ pub enum RelayError {
 pub struct RelayTiming {
     pub connect_timeout: Duration,
     /// How long one chunk may wait for its reply. The relay answers once
-    /// its own push is done, so this is generous.
+    /// its own push is done, so this is generous. A reply that doesn't
+    /// come in time closes the connection: the relay may still answer
+    /// later, and that late answer must not reach a newer request.
     pub reply_timeout: Duration,
+    /// How often this client pings the relay.
+    pub ping_period: Duration,
+    /// No frame at all from the relay (replies, pings, pongs) for this
+    /// long closes the connection, so a silent or half-open socket is
+    /// re-dialled instead of reused. The relay pings every 60 s itself
+    /// and answers this client's pings.
+    pub idle_timeout: Duration,
     /// Attempts per chunk, the first included.
     pub attempts: u32,
     /// The wait before the second attempt; doubled after each.
@@ -72,6 +83,8 @@ impl Default for RelayTiming {
         Self {
             connect_timeout: Duration::from_secs(15),
             reply_timeout: Duration::from_secs(300),
+            ping_period: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(120),
             attempts: 6,
             first_backoff: Duration::from_secs(1),
         }
@@ -110,13 +123,108 @@ pub struct RelayClient {
     conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
 }
 
-type Pending = Arc<Mutex<HashMap<[u8; 32], VecDeque<oneshot::Sender<pb::PutResponse>>>>>;
-
+/// One open connection: the queue its writer sends from, and what its
+/// reader hands replies to.
 #[derive(Debug)]
 struct Conn {
     outgoing: mpsc::Sender<Vec<u8>>,
-    pending: Pending,
-    alive: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    tasks: [AbortHandle; 2],
+}
+
+#[derive(Debug)]
+struct Shared {
+    pending: Mutex<Pending>,
+    /// Woken when an address's request is answered or dropped, and when
+    /// the connection closes.
+    freed: Notify,
+}
+
+/// The requests waiting for a reply, by chunk address. Replies carry no
+/// request id and the relay answers out of order, so a connection has at
+/// most one request per address in flight; another push of the same
+/// address waits for that one to be answered.
+///
+/// A request whose caller went away after sending it stays here until its
+/// reply comes (its receiver is gone, so the reply is dropped), so that
+/// reply can't be taken for a newer request.
+#[derive(Debug)]
+struct Pending {
+    /// `false` once the connection closed. Read and cleared under the same
+    /// lock as `waiters`, so no request is added after the close dropped
+    /// them all.
+    open: bool,
+    waiters: HashMap<[u8; 32], Waiter>,
+    next_id: u64,
+}
+
+#[derive(Debug)]
+struct Waiter {
+    id: u64,
+    reply: oneshot::Sender<pb::PutResponse>,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_open(&self) -> bool {
+        self.lock().open
+    }
+
+    /// Mark the connection closed and drop every waiter, which tells them
+    /// it is gone.
+    fn close(&self) {
+        {
+            let mut pending = self.lock();
+            pending.open = false;
+            pending.waiters.clear();
+        }
+        self.freed.notify_waiters();
+    }
+}
+
+impl Conn {
+    /// Close the connection now: fail its waiters and stop both tasks,
+    /// which drops the socket.
+    fn close(&self) {
+        self.shared.close();
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+/// An address's slot in [`Pending`], held by one push. Dropped before its
+/// request was sent (the push failed or its caller went away), it frees
+/// the slot; once sent, the reply or the connection's close frees it.
+struct Claim<'a> {
+    shared: &'a Shared,
+    address: [u8; 32],
+    id: u64,
+    sent: bool,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
+        {
+            let mut pending = self.shared.lock();
+            if pending
+                .waiters
+                .get(&self.address)
+                .is_some_and(|w| w.id == self.id)
+            {
+                pending.waiters.remove(&self.address);
+            }
+        }
+        self.shared.freed.notify_waiters();
+    }
 }
 
 impl RelayClient {
@@ -169,13 +277,7 @@ impl RelayClient {
         stamp: &[u8],
     ) -> Result<(), RelayError> {
         let conn = self.connection().await?;
-        let (tx, rx) = oneshot::channel();
-        conn.pending
-            .lock()
-            .expect("relay pending lock")
-            .entry(address)
-            .or_default()
-            .push_back(tx);
+        let (mut claim, rx) = self.claim(&conn, address).await?;
         let request = pb::Request {
             body: Some(pb::request::Body::Put(pb::PutRequest {
                 address: address.to_vec(),
@@ -185,15 +287,20 @@ impl RelayClient {
             })),
         };
         if conn.outgoing.send(request.encode_to_vec()).await.is_err() {
-            conn.alive.store(false, Ordering::Relaxed);
+            conn.close();
             return Err(RelayError::Unreachable("the connection closed".into()));
         }
+        claim.sent = true;
         let put = match tokio::time::timeout(self.timing.reply_timeout, rx).await {
             Err(_) => {
+                // The relay may still answer; on a new connection that late
+                // reply can't be mistaken for a later request's. A silent
+                // or half-open socket is re-dialled by the retry.
+                conn.close();
                 return Err(RelayError::Unreachable(format!(
-                    "no reply within {} s",
-                    self.timing.reply_timeout.as_secs()
-                )))
+                    "no reply within {:?}",
+                    self.timing.reply_timeout
+                )));
             }
             Ok(Err(_)) => return Err(RelayError::Unreachable("the connection dropped".into())),
             Ok(Ok(put)) => put,
@@ -208,10 +315,61 @@ impl RelayClient {
         }
     }
 
+    /// Take `address`'s slot on `conn`, waiting while an earlier request
+    /// for the same address is in flight there. Only a request that holds
+    /// the slot for a whole `reply_timeout` (one its caller gave up on, so
+    /// nothing else times it out) closes the connection; a queue of
+    /// requests each answered in time doesn't.
+    async fn claim<'a>(
+        &self,
+        conn: &'a Conn,
+        address: [u8; 32],
+    ) -> Result<(Claim<'a>, oneshot::Receiver<pb::PutResponse>), RelayError> {
+        let mut occupant = None;
+        let mut deadline = tokio::time::Instant::now();
+        loop {
+            let freed = conn.shared.freed.notified();
+            tokio::pin!(freed);
+            {
+                let mut pending = conn.shared.lock();
+                if !pending.open {
+                    return Err(RelayError::Unreachable("the connection closed".into()));
+                }
+                let Some(holder) = pending.waiters.get(&address).map(|w| w.id) else {
+                    pending.next_id += 1;
+                    let id = pending.next_id;
+                    let (reply, rx) = oneshot::channel();
+                    pending.waiters.insert(address, Waiter { id, reply });
+                    let claim = Claim {
+                        shared: &conn.shared,
+                        address,
+                        id,
+                        sent: false,
+                    };
+                    return Ok((claim, rx));
+                };
+                if occupant != Some(holder) {
+                    occupant = Some(holder);
+                    deadline = tokio::time::Instant::now() + self.timing.reply_timeout;
+                }
+                // Registered before the lock is released, so a wake-up
+                // between here and the await isn't lost.
+                freed.as_mut().enable();
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                conn.close();
+                return Err(RelayError::Unreachable(format!(
+                    "an earlier request for this chunk got no reply within {:?}",
+                    self.timing.reply_timeout
+                )));
+            }
+        }
+    }
+
     /// The open connection, or a new one.
     async fn connection(&self) -> Result<Arc<Conn>, RelayError> {
         let mut slot = self.conn.lock().await;
-        if let Some(conn) = slot.as_ref().filter(|c| c.alive.load(Ordering::Relaxed)) {
+        if let Some(conn) = slot.as_ref().filter(|c| c.shared.is_open()) {
             return Ok(Arc::clone(conn));
         }
         let conn = Arc::new(self.connect().await?);
@@ -254,29 +412,54 @@ impl RelayClient {
 
         let (mut sink, mut stream) = ws.split();
         let (outgoing, mut queue) = mpsc::channel::<Vec<u8>>(256);
-        let pending: Pending = Arc::default();
-        let alive = Arc::new(AtomicBool::new(true));
+        let shared = Arc::new(Shared {
+            pending: Mutex::new(Pending {
+                open: true,
+                waiters: HashMap::new(),
+                next_id: 0,
+            }),
+            freed: Notify::new(),
+        });
 
-        let writer_alive = Arc::clone(&alive);
-        tokio::spawn(async move {
-            while let Some(bytes) = queue.recv().await {
-                if sink.send(Message::Binary(bytes.into())).await.is_err() {
+        let writer_shared = Arc::clone(&shared);
+        let ping_period = self.timing.ping_period;
+        let writer = tokio::spawn(async move {
+            let mut ping =
+                tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    bytes = queue.recv() => match bytes {
+                        Some(bytes) => Message::Binary(bytes.into()),
+                        None => break,
+                    },
+                    _ = ping.tick() => Message::Ping(Vec::new().into()),
+                };
+                if sink.send(message).await.is_err() {
                     break;
                 }
             }
-            writer_alive.store(false, Ordering::Relaxed);
+            writer_shared.close();
             let _ = sink.close().await;
-        });
+        })
+        .abort_handle();
 
-        let (reader_pending, reader_alive) = (Arc::clone(&pending), Arc::clone(&alive));
-        let url = self.url.clone();
-        tokio::spawn(async move {
-            while let Some(message) = stream.next().await {
-                let bytes = match message {
-                    Ok(Message::Binary(bytes)) => bytes,
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    // Pings are answered by tungstenite itself.
-                    Ok(_) => continue,
+        let reader_shared = Arc::clone(&shared);
+        let reader_stops_writer = writer.clone();
+        let (url, idle_timeout) = (self.url.clone(), self.timing.idle_timeout);
+        let reader = tokio::spawn(async move {
+            loop {
+                let bytes = match tokio::time::timeout(idle_timeout, stream.next()).await {
+                    Err(_) => {
+                        debug!(target: "ant_retrieval::relay", relay = %url, "relay silent for {idle_timeout:?}; closing the connection");
+                        break;
+                    }
+                    Ok(Some(Ok(Message::Binary(bytes)))) => bytes,
+                    Ok(None | Some(Ok(Message::Close(_)) | Err(_))) => break,
+                    // Pings are answered by tungstenite itself; any frame
+                    // shows the relay is there.
+                    Ok(Some(Ok(_))) => continue,
                 };
                 let Ok(pb::Response {
                     body: Some(pb::response::Body::Put(put)),
@@ -287,28 +470,22 @@ impl RelayClient {
                 let Ok(address) = <[u8; 32]>::try_from(&put.address[..]) else {
                     continue;
                 };
-                let waiter = {
-                    let mut pending = reader_pending.lock().expect("relay pending lock");
-                    let waiter = pending.get_mut(&address).and_then(VecDeque::pop_front);
-                    if pending.get(&address).is_some_and(VecDeque::is_empty) {
-                        pending.remove(&address);
-                    }
-                    waiter
-                };
+                let waiter = reader_shared.lock().waiters.remove(&address);
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(put);
+                    let _ = waiter.reply.send(put);
+                    reader_shared.freed.notify_waiters();
                 }
             }
-            reader_alive.store(false, Ordering::Relaxed);
-            // Dropping the waiters tells them the connection is gone.
-            reader_pending.lock().expect("relay pending lock").clear();
+            reader_shared.close();
+            reader_stops_writer.abort();
             debug!(target: "ant_retrieval::relay", relay = %url, "relay connection closed");
-        });
+        })
+        .abort_handle();
 
         Ok(Conn {
             outgoing,
-            pending,
-            alive,
+            shared,
+            tasks: [writer, reader],
         })
     }
 }
@@ -333,6 +510,11 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 #[derive(Debug, Clone, Default)]
 pub struct RelayRoutes {
     inner: Arc<RwLock<Routes>>,
+    /// Held by [`RelayRoutes::load`] and [`RelayRoutes::set`] for a whole
+    /// change, so they don't interleave; `inner` is only locked to read or
+    /// swap the map, never across the file I/O, so pushes looking up
+    /// their relay never wait on the disk.
+    changing: Arc<Mutex<()>>,
     timing: RelayTiming,
 }
 
@@ -352,6 +534,7 @@ impl RelayRoutes {
     pub fn with_timing(timing: RelayTiming) -> Self {
         Self {
             inner: Arc::default(),
+            changing: Arc::default(),
             timing,
         }
     }
@@ -376,6 +559,10 @@ impl RelayRoutes {
     /// remember it as the file [`RelayRoutes::set`] writes. Returns how
     /// many batches are bound.
     pub fn load(&self, postage_dir: &Path) -> Result<usize, String> {
+        let _changing = self
+            .changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = postage_dir.join(RELAYS_FILE);
         let file: RoutesFile = match std::fs::read_to_string(&path) {
             Ok(text) => {
@@ -407,46 +594,49 @@ impl RelayRoutes {
         Ok(n)
     }
 
-    /// Bind `batch` to `url`, or unbind it with `None`, and save.
+    /// Bind `batch` to `url`, or unbind it with `None`, and save. This
+    /// writes the file, so call it off the async runtime's worker threads
+    /// (`spawn_blocking`).
     pub fn set(&self, batch: [u8; 32], url: Option<&str>) -> Result<(), String> {
-        let mut routes = self.inner.write().expect("relay routes lock");
-        let Some(path) = routes.file.clone() else {
-            return Err("relay routes are not loaded (no postage directory yet)".into());
+        let _changing = self
+            .changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (path, mut by_batch) = {
+            let routes = self.inner.read().expect("relay routes lock");
+            let Some(path) = routes.file.clone() else {
+                return Err("relay routes are not loaded (no postage directory yet)".into());
+            };
+            (path, routes.by_batch.clone())
         };
-        let previous = routes.by_batch.get(&batch).cloned();
         match url {
             Some(url) => {
-                let shared = routes.by_batch.values().find(|c| c.url() == url).cloned();
+                let shared = by_batch.values().find(|c| c.url() == url).cloned();
                 let client = match shared {
                     Some(c) => c,
                     None => {
                         Arc::new(RelayClient::new(url, self.timing).map_err(|e| e.to_string())?)
                     }
                 };
-                routes.by_batch.insert(batch, client);
+                by_batch.insert(batch, client);
             }
             None => {
-                routes.by_batch.remove(&batch);
+                by_batch.remove(&batch);
             }
         }
         let file = RoutesFile {
-            relays: routes
-                .by_batch
+            relays: by_batch
                 .iter()
                 .map(|(id, c)| (hex::encode(id), c.url().to_string()))
                 .collect(),
         };
         let text = serde_json::to_string_pretty(&file).expect("serializable");
         let tmp = path.with_extension("json.tmp");
-        let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
-        if let Err(e) = written {
-            // Keep memory and disk in step: undo the change.
-            match previous {
-                Some(c) => routes.by_batch.insert(batch, c),
-                None => routes.by_batch.remove(&batch),
-            };
-            return Err(format!("{}: {e}", path.display()));
-        }
+        // Memory only changes once the file did, so the two stay in step.
+        std::fs::write(&tmp, text)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        self.inner.write().expect("relay routes lock").by_batch = by_batch;
         Ok(())
     }
 }
@@ -454,12 +644,14 @@ impl RelayRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
     const FAST: RelayTiming = RelayTiming {
         connect_timeout: Duration::from_secs(2),
         reply_timeout: Duration::from_secs(2),
+        ping_period: Duration::from_secs(30),
+        idle_timeout: Duration::from_secs(30),
         attempts: 4,
         first_backoff: Duration::from_millis(10),
     };
@@ -601,6 +793,209 @@ mod tests {
             client.push(addr(0x01), b"d", b"s").await,
             Err(RelayError::Unreachable(_))
         ));
+    }
+
+    /// A relay that answers each Put on its own task, so out of order, by
+    /// its stamp: `slow` is `OK` after 200 ms, `bad` is `BAD_REQUEST` at
+    /// once and `slow-bad` after 400 ms, `never` is never answered, anything else is `OK`. With
+    /// `silent`, it completes the handshake and then never reads or writes
+    /// again, like a half-open connection. Returns its URL and the number
+    /// of connections it accepted.
+    async fn stamp_relay(silent: bool) -> (String, Arc<AtomicU32>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/chunks/stream", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&connections);
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let ws = tokio_tungstenite::accept_hdr_async(tcp, select_subprotocol)
+                        .await
+                        .unwrap();
+                    if silent {
+                        let _held = ws;
+                        return std::future::pending::<()>().await;
+                    }
+                    let (mut sink, mut stream) = ws.split();
+                    let (tx, mut rx) = mpsc::unbounded_channel::<pb::PutResponse>();
+                    tokio::spawn(async move {
+                        while let Some(put) = rx.recv().await {
+                            let reply = pb::Response {
+                                body: Some(pb::response::Body::Put(put)),
+                            };
+                            if sink
+                                .send(Message::Binary(reply.encode_to_vec().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    while let Some(Ok(message)) = stream.next().await {
+                        let Message::Binary(bytes) = message else {
+                            continue;
+                        };
+                        let Some(pb::request::Body::Put(put)) =
+                            pb::Request::decode(&bytes[..]).unwrap().body
+                        else {
+                            continue;
+                        };
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let (status, error) = match &put.stamp[..] {
+                                b"slow" => {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    (pb::Status::Ok, "")
+                                }
+                                b"bad" => (pb::Status::BadRequest, "batch not accepted"),
+                                b"slow-bad" => {
+                                    tokio::time::sleep(Duration::from_millis(400)).await;
+                                    (pb::Status::BadRequest, "batch not accepted")
+                                }
+                                b"never" => return,
+                                _ => (pb::Status::Ok, ""),
+                            };
+                            let _ = tx.send(pb::PutResponse {
+                                address: put.address,
+                                status: status as i32,
+                                error: error.into(),
+                            });
+                        });
+                    }
+                });
+            }
+        });
+        (url, connections)
+    }
+
+    #[tokio::test]
+    async fn a_silent_relay_is_dialled_again() {
+        let (url, connections) = stamp_relay(true).await;
+        let timing = RelayTiming {
+            reply_timeout: Duration::from_secs(30),
+            ping_period: Duration::from_millis(100),
+            idle_timeout: Duration::from_millis(300),
+            attempts: 2,
+            ..FAST
+        };
+        let client = RelayClient::new(&url, timing).unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            client.push(addr(0x01), b"d", b"s").await,
+            Err(RelayError::Unreachable(_))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?}, not the idle timeout",
+            started.elapsed()
+        );
+        // Each attempt had its own connection, and so does the next push.
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+        let _ = client.push(addr(0x01), b"d", b"s").await;
+        assert_eq!(connections.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_chunk_closes_the_connection() {
+        let (url, connections) = stamp_relay(false).await;
+        let timing = RelayTiming {
+            reply_timeout: Duration::from_millis(300),
+            attempts: 1,
+            ..FAST
+        };
+        let client = RelayClient::new(&url, timing).unwrap();
+        assert_eq!(
+            client.push(addr(0x01), b"d", b"never").await,
+            Err(RelayError::Unreachable("no reply within 300ms".into()))
+        );
+        // The same chunk again gets its own reply, on a new connection, not
+        // the stale request's waiter.
+        assert_eq!(client.push(addr(0x01), b"d", b"ok").await, Ok(()));
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_pushes_of_one_address_keep_their_own_replies() {
+        let (url, connections) = stamp_relay(false).await;
+        let client = Arc::new(RelayClient::new(&url, FAST).unwrap());
+        // Batch X's push is answered slowly with OK, batch Y's at once with
+        // BAD_REQUEST; the relay's replies carry only the address.
+        let x = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.push(addr(0x01), b"d", b"slow").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let y = client.push(addr(0x01), b"d", b"bad").await;
+        assert_eq!(x.await.unwrap(), Ok(()));
+        assert_eq!(y, Err(RelayError::Refused("batch not accepted".into())));
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_push_given_up_after_sending_keeps_its_slot() {
+        let (url, connections) = stamp_relay(false).await;
+        let client = Arc::new(RelayClient::new(&url, FAST).unwrap());
+        // Open the connection first, so the request below goes out at once.
+        assert_eq!(client.push(addr(0x02), b"d", b"ok").await, Ok(()));
+        // The caller goes away after the request went out; the relay
+        // answers it `OK` 200 ms later.
+        let gone = tokio::time::timeout(
+            Duration::from_millis(50),
+            client.push(addr(0x01), b"d", b"slow"),
+        )
+        .await;
+        assert!(gone.is_err());
+        // The next push of that address waits for that reply instead of
+        // taking it as its own: its own answer is a refusal, 400 ms later.
+        assert_eq!(
+            client.push(addr(0x01), b"d", b"slow-bad").await,
+            Err(RelayError::Refused("batch not accepted".into()))
+        );
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_queue_of_answered_pushes_keeps_the_connection() {
+        let (url, connections) = stamp_relay(false).await;
+        let timing = RelayTiming {
+            reply_timeout: Duration::from_millis(500),
+            attempts: 1,
+            ..FAST
+        };
+        let client = Arc::new(RelayClient::new(&url, timing).unwrap());
+        // Eight pushes of one chunk, each answered in 200 ms: together they
+        // take longer than one reply timeout, but none of them is late.
+        let pushes: Vec<_> = (0..8)
+            .map(|_| {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move { client.push(addr(0x01), b"d", b"slow").await })
+            })
+            .collect();
+        for p in pushes {
+            assert_eq!(p.await.unwrap(), Ok(()));
+        }
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_takes_no_new_requests() {
+        let (url, _) = stamp_relay(false).await;
+        let client = RelayClient::new(&url, FAST).unwrap();
+        let conn = client.connection().await.unwrap();
+        // The reader saw the close; the writer (and so `outgoing`) is
+        // still up. A push holding this connection fails at once rather
+        // than waiting out the reply timeout.
+        conn.shared.close();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            client.claim(&conn, addr(0x01)).await,
+            Err(RelayError::Unreachable(_))
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        conn.close();
     }
 
     #[test]
