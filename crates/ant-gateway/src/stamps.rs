@@ -735,7 +735,9 @@ async fn batch_relay(handle: &GatewayHandle, id: &str, relay: Option<String>) ->
                 StatusCode::NOT_FOUND
             } else if message.contains("no upload runtime") {
                 StatusCode::SERVICE_UNAVAILABLE
-            } else if message.contains("invalid relay URL") {
+            } else if message.starts_with("invalid relay URL") {
+                // Only the URL in this request; a bad URL inside a
+                // `relays.json` that failed to load is the node's problem.
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR

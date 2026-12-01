@@ -888,6 +888,7 @@ pub async fn upload_chunk(
         body.to_vec(),
         batch_id,
         stamp.map(|s| s.to_vec()),
+        false,
         ack_tx,
     );
     if handle.commands.send(cmd).await.is_err() {
@@ -1175,6 +1176,7 @@ pub async fn upload_pss(
         batch_id,
         stamp: None,
         require_deep: false,
+        direct: false,
         ack_when_stored: false,
         ack: ack_tx,
     };
@@ -1223,12 +1225,15 @@ pub async fn upload_pss(
 /// chunk is a SOC (`soc_address`), `PushChunk` for a CAC. Both accept a
 /// shallow receipt after the deeper-storer hunt, exactly like bee's own
 /// pusher (strict receipts are the upload-job manager's policy, not the
-/// HTTP API's), and answer once the push is done.
+/// HTTP API's), and answer once the push is done. `direct` is set for a
+/// relay's own pushes, which are never relayed again (see
+/// `ControlCommand::PushChunk::direct`).
 pub(crate) fn bee_push_command(
     soc_address: Option<[u8; 32]>,
     wire: Vec<u8>,
     batch_id: [u8; 32],
     stamp: Option<Vec<u8>>,
+    direct: bool,
     ack: oneshot::Sender<ControlAck>,
 ) -> ControlCommand {
     match soc_address {
@@ -1238,6 +1243,7 @@ pub(crate) fn bee_push_command(
             batch_id,
             stamp,
             ack_when_stored: false,
+            direct,
             ack,
         },
         None => ControlCommand::PushChunk {
@@ -1246,6 +1252,7 @@ pub(crate) fn bee_push_command(
             stamp,
             require_deep: false,
             ack_when_stored: false,
+            direct,
             ack,
         },
     }
@@ -1459,6 +1466,7 @@ pub async fn upload_soc(
         wire,
         batch_id,
         stamp.map(|s| s.to_vec()),
+        false,
         ack_tx,
     );
     if handle.commands.send(cmd).await.is_err() {
@@ -2427,6 +2435,7 @@ pub(crate) async fn push_chunks(
                 stamp: None,
                 // Bee-parity accept-shallow (see POST /chunks above).
                 require_deep: false,
+                direct: false,
                 ack_when_stored,
                 ack: ack_tx,
             };
@@ -2538,6 +2547,7 @@ async fn push_replica_socs(
                 wire: chunk.wire,
                 batch_id,
                 stamp: None,
+                direct: false,
                 ack_when_stored,
                 ack: ack_tx,
             };

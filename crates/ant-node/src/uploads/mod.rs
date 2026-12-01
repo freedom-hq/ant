@@ -598,6 +598,7 @@ async fn push_attempt(
             stamp: None,
             require_deep: require_deep_receipts(),
             ack_when_stored: false,
+            direct: false,
             ack: ack_tx,
         })
         .await

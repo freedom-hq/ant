@@ -10,8 +10,10 @@
 //!   drops, goes silent ([`RelayTiming::idle_timeout`]) or leaves a chunk
 //!   unanswered past [`RelayTiming::reply_timeout`]. Replies are matched to
 //!   requests by chunk address, with one request per address in flight.
+//!   One dial at a time: concurrent pushes wait for the dial in progress
+//!   and share its outcome.
 //! - `BUSY`, other errors and connection failures are retried with backoff
-//!   ([`RelayTiming`]); a refusal (`BAD_REQUEST`, `UNAVAILABLE`: unlisted
+//!   within [`RelayTiming::retry_budget`]; a refusal (`BAD_REQUEST`, `UNAVAILABLE`: unlisted
 //!   batch, bad stamp, quota used up) is not.
 //! - There is no fallback to a direct push: a node that relays usually
 //!   can't pay for one. A relay that stays down fails the push as
@@ -25,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
+use futures::future::BoxFuture;
+use futures::{FutureExt, SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::AbortHandle;
@@ -76,6 +79,16 @@ pub struct RelayTiming {
     pub attempts: u32,
     /// The wait before the second attempt; doubled after each.
     pub first_backoff: Duration,
+    /// No new attempt starts once this long has passed since the push
+    /// began (counting the backoff before it). This bounds when attempts
+    /// start, not when the push ends: the last one can still take its own
+    /// `connect_timeout` (or, if it got as far as sending, its
+    /// `reply_timeout`). Against a relay that can't be reached, a push
+    /// fails as [`RelayError::Unreachable`] within `retry_budget +
+    /// connect_timeout`, about 90 s at the defaults (attempt 6 would start
+    /// at about 106 s), inside the 2 min that the gateway and upload jobs
+    /// give a push.
+    pub retry_budget: Duration,
 }
 
 impl Default for RelayTiming {
@@ -87,6 +100,7 @@ impl Default for RelayTiming {
             idle_timeout: Duration::from_secs(120),
             attempts: 6,
             first_backoff: Duration::from_secs(1),
+            retry_budget: Duration::from_secs(90),
         }
     }
 }
@@ -120,7 +134,7 @@ pub struct RelayClient {
     url: String,
     timing: RelayTiming,
     tls: Option<Arc<rustls::ClientConfig>>,
-    conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+    conn: Arc<Mutex<Slot>>,
 }
 
 /// One open connection: the queue its writer sends from, and what its
@@ -235,7 +249,7 @@ impl RelayClient {
             url: url.to_string(),
             timing,
             tls,
-            conn: tokio::sync::Mutex::new(None),
+            conn: Arc::default(),
         })
     }
 
@@ -253,6 +267,7 @@ impl RelayClient {
         data: &[u8],
         stamp: &[u8],
     ) -> Result<(), RelayError> {
+        let started = tokio::time::Instant::now();
         let mut backoff = self.timing.first_backoff;
         let mut attempt = 1;
         loop {
@@ -260,6 +275,7 @@ impl RelayClient {
                 Ok(()) => return Ok(()),
                 Err(e @ (RelayError::Refused(_) | RelayError::InvalidUrl(_))) => return Err(e),
                 Err(e) if attempt >= self.timing.attempts => return Err(e),
+                Err(e) if started.elapsed() + backoff > self.timing.retry_budget => return Err(e),
                 Err(e) => {
                     debug!(target: "ant_retrieval::relay", relay = %self.url, chunk = %hex::encode(address), attempt, error = %e, "relay push failed; retrying");
                     tokio::time::sleep(backoff).await;
@@ -366,128 +382,220 @@ impl RelayClient {
         }
     }
 
-    /// The open connection, or a new one.
+    /// The open connection, or a new one. One dial at a time: a push
+    /// that finds a dial in progress waits for it and shares its outcome,
+    /// a failure included, so against a relay that never completes the
+    /// handshake concurrent pushes don't each spend a `connect_timeout`
+    /// one after another. The dial runs in its own task, so it finishes
+    /// (and frees the slot) even if every push waiting on it gives up.
     async fn connection(&self) -> Result<Arc<Conn>, RelayError> {
-        let mut slot = self.conn.lock().await;
-        if let Some(conn) = slot.as_ref().filter(|c| c.shared.is_open()) {
-            return Ok(Arc::clone(conn));
+        let dial = {
+            let mut slot = lock_slot(&self.conn);
+            match &slot.state {
+                SlotState::Open(conn) if conn.shared.is_open() => return Ok(Arc::clone(conn)),
+                SlotState::Dialing { dial, .. } => dial.clone(),
+                SlotState::Idle | SlotState::Open(_) => {
+                    slot.next_dial += 1;
+                    let id = slot.next_dial;
+                    let task = tokio::spawn(dial(
+                        self.url.clone(),
+                        self.timing,
+                        self.tls.clone(),
+                        Arc::clone(&self.conn),
+                        id,
+                    ));
+                    let dial = async move {
+                        task.await.unwrap_or_else(|e| {
+                            Err(RelayError::Unreachable(format!("dialling failed: {e}")))
+                        })
+                    }
+                    .boxed()
+                    .shared();
+                    slot.state = SlotState::Dialing {
+                        id,
+                        dial: dial.clone(),
+                    };
+                    dial
+                }
+            }
+        };
+        let conn = dial.await?;
+        // A dial that finished a while ago may hand back a connection
+        // that has closed since.
+        if conn.shared.is_open() {
+            Ok(conn)
+        } else {
+            Err(RelayError::Unreachable("the connection closed".into()))
         }
-        let conn = Arc::new(self.connect().await?);
-        *slot = Some(Arc::clone(&conn));
-        Ok(conn)
     }
+}
 
-    async fn connect(&self) -> Result<Conn, RelayError> {
-        let mut request = self
-            .url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| RelayError::InvalidUrl(e.to_string()))?;
-        request.headers_mut().insert(
-            SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static(pb::SUBPROTOCOL),
-        );
-        let connector = self
-            .tls
-            .as_ref()
-            .map(|c| tokio_tungstenite::Connector::Rustls(Arc::clone(c)));
-        let handshake =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector);
-        let (ws, response) = tokio::time::timeout(self.timing.connect_timeout, handshake)
-            .await
-            .map_err(|_| RelayError::Unreachable("connecting timed out".into()))?
-            .map_err(|e| RelayError::Unreachable(e.to_string()))?;
-        let selected = response
-            .headers()
-            .get(SEC_WEBSOCKET_PROTOCOL)
-            .and_then(|v| v.to_str().ok());
-        if selected != Some(pb::SUBPROTOCOL) {
-            return Err(RelayError::Refused(format!(
-                "{} does not speak {}",
-                self.url,
-                pb::SUBPROTOCOL
-            )));
+type Dial = futures::future::Shared<BoxFuture<'static, Result<Arc<Conn>, RelayError>>>;
+
+/// A [`RelayClient`]'s connection: none, open, or being dialled.
+#[derive(Default)]
+struct Slot {
+    state: SlotState,
+    next_dial: u64,
+}
+
+#[derive(Default)]
+enum SlotState {
+    #[default]
+    Idle,
+    Open(Arc<Conn>),
+    Dialing {
+        id: u64,
+        dial: Dial,
+    },
+}
+
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.state {
+            SlotState::Idle => "Idle",
+            SlotState::Open(_) => "Open",
+            SlotState::Dialing { .. } => "Dialing",
+        })
+    }
+}
+
+fn lock_slot(slot: &Mutex<Slot>) -> std::sync::MutexGuard<'_, Slot> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Dial `url` and put the outcome in `slot`, unless the slot has moved on
+/// to another dial since dial `id` started.
+async fn dial(
+    url: String,
+    timing: RelayTiming,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    slot: Arc<Mutex<Slot>>,
+    id: u64,
+) -> Result<Arc<Conn>, RelayError> {
+    let result = connect(&url, timing, tls.as_ref()).await.map(Arc::new);
+    let mut slot = lock_slot(&slot);
+    if matches!(slot.state, SlotState::Dialing { id: current, .. } if current == id) {
+        slot.state = match &result {
+            Ok(conn) => SlotState::Open(Arc::clone(conn)),
+            Err(_) => SlotState::Idle,
+        };
+    }
+    result
+}
+
+/// Open a connection to `url`: the WebSocket handshake, then the writer
+/// (requests and pings) and reader (replies) tasks.
+async fn connect(
+    url: &str,
+    timing: RelayTiming,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<Conn, RelayError> {
+    let mut request = url
+        .into_client_request()
+        .map_err(|e| RelayError::InvalidUrl(e.to_string()))?;
+    request.headers_mut().insert(
+        SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static(pb::SUBPROTOCOL),
+    );
+    let connector = tls.map(|c| tokio_tungstenite::Connector::Rustls(Arc::clone(c)));
+    let handshake =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector);
+    let (ws, response) = tokio::time::timeout(timing.connect_timeout, handshake)
+        .await
+        .map_err(|_| RelayError::Unreachable("connecting timed out".into()))?
+        .map_err(|e| RelayError::Unreachable(e.to_string()))?;
+    let selected = response
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok());
+    if selected != Some(pb::SUBPROTOCOL) {
+        return Err(RelayError::Refused(format!(
+            "{} does not speak {}",
+            url,
+            pb::SUBPROTOCOL
+        )));
+    }
+    info!(target: "ant_retrieval::relay", relay = %url, "connected to relay");
+
+    let (mut sink, mut stream) = ws.split();
+    let (outgoing, mut queue) = mpsc::channel::<Vec<u8>>(256);
+    let shared = Arc::new(Shared {
+        pending: Mutex::new(Pending {
+            open: true,
+            waiters: HashMap::new(),
+            next_id: 0,
+        }),
+        freed: Notify::new(),
+    });
+
+    let writer_shared = Arc::clone(&shared);
+    let ping_period = timing.ping_period;
+    let writer = tokio::spawn(async move {
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let message = tokio::select! {
+                biased;
+                bytes = queue.recv() => match bytes {
+                    Some(bytes) => Message::Binary(bytes.into()),
+                    None => break,
+                },
+                _ = ping.tick() => Message::Ping(Vec::new().into()),
+            };
+            if sink.send(message).await.is_err() {
+                break;
+            }
         }
-        info!(target: "ant_retrieval::relay", relay = %self.url, "connected to relay");
+        writer_shared.close();
+        let _ = sink.close().await;
+    })
+    .abort_handle();
 
-        let (mut sink, mut stream) = ws.split();
-        let (outgoing, mut queue) = mpsc::channel::<Vec<u8>>(256);
-        let shared = Arc::new(Shared {
-            pending: Mutex::new(Pending {
-                open: true,
-                waiters: HashMap::new(),
-                next_id: 0,
-            }),
-            freed: Notify::new(),
-        });
-
-        let writer_shared = Arc::clone(&shared);
-        let ping_period = self.timing.ping_period;
-        let writer = tokio::spawn(async move {
-            let mut ping =
-                tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
-            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                let message = tokio::select! {
-                    biased;
-                    bytes = queue.recv() => match bytes {
-                        Some(bytes) => Message::Binary(bytes.into()),
-                        None => break,
-                    },
-                    _ = ping.tick() => Message::Ping(Vec::new().into()),
-                };
-                if sink.send(message).await.is_err() {
+    let reader_shared = Arc::clone(&shared);
+    let reader_stops_writer = writer.clone();
+    let (url, idle_timeout) = (url.to_string(), timing.idle_timeout);
+    let reader = tokio::spawn(async move {
+        loop {
+            let bytes = match tokio::time::timeout(idle_timeout, stream.next()).await {
+                Err(_) => {
+                    debug!(target: "ant_retrieval::relay", relay = %url, "relay silent for {idle_timeout:?}; closing the connection");
                     break;
                 }
+                Ok(Some(Ok(Message::Binary(bytes)))) => bytes,
+                Ok(None | Some(Ok(Message::Close(_)) | Err(_))) => break,
+                // Pings are answered by tungstenite itself; any frame
+                // shows the relay is there.
+                Ok(Some(Ok(_))) => continue,
+            };
+            let Ok(pb::Response {
+                body: Some(pb::response::Body::Put(put)),
+            }) = pb::Response::decode(&bytes[..])
+            else {
+                continue;
+            };
+            let Ok(address) = <[u8; 32]>::try_from(&put.address[..]) else {
+                continue;
+            };
+            let waiter = reader_shared.lock().waiters.remove(&address);
+            if let Some(waiter) = waiter {
+                let _ = waiter.reply.send(put);
+                reader_shared.freed.notify_waiters();
             }
-            writer_shared.close();
-            let _ = sink.close().await;
-        })
-        .abort_handle();
+        }
+        reader_shared.close();
+        reader_stops_writer.abort();
+        debug!(target: "ant_retrieval::relay", relay = %url, "relay connection closed");
+    })
+    .abort_handle();
 
-        let reader_shared = Arc::clone(&shared);
-        let reader_stops_writer = writer.clone();
-        let (url, idle_timeout) = (self.url.clone(), self.timing.idle_timeout);
-        let reader = tokio::spawn(async move {
-            loop {
-                let bytes = match tokio::time::timeout(idle_timeout, stream.next()).await {
-                    Err(_) => {
-                        debug!(target: "ant_retrieval::relay", relay = %url, "relay silent for {idle_timeout:?}; closing the connection");
-                        break;
-                    }
-                    Ok(Some(Ok(Message::Binary(bytes)))) => bytes,
-                    Ok(None | Some(Ok(Message::Close(_)) | Err(_))) => break,
-                    // Pings are answered by tungstenite itself; any frame
-                    // shows the relay is there.
-                    Ok(Some(Ok(_))) => continue,
-                };
-                let Ok(pb::Response {
-                    body: Some(pb::response::Body::Put(put)),
-                }) = pb::Response::decode(&bytes[..])
-                else {
-                    continue;
-                };
-                let Ok(address) = <[u8; 32]>::try_from(&put.address[..]) else {
-                    continue;
-                };
-                let waiter = reader_shared.lock().waiters.remove(&address);
-                if let Some(waiter) = waiter {
-                    let _ = waiter.reply.send(put);
-                    reader_shared.freed.notify_waiters();
-                }
-            }
-            reader_shared.close();
-            reader_stops_writer.abort();
-            debug!(target: "ant_retrieval::relay", relay = %url, "relay connection closed");
-        })
-        .abort_handle();
-
-        Ok(Conn {
-            outgoing,
-            shared,
-            tasks: [writer, reader],
-        })
-    }
+    Ok(Conn {
+        outgoing,
+        shared,
+        tasks: [writer, reader],
+    })
 }
 
 /// TLS for `wss://` relays: rustls with the ring provider and Mozilla's
@@ -522,6 +630,10 @@ pub struct RelayRoutes {
 struct Routes {
     by_batch: HashMap<[u8; 32], Arc<RelayClient>>,
     file: Option<PathBuf>,
+    /// The postage directory whose `relays.json` failed to load, and why.
+    /// [`RelayRoutes::set`] tries that file again rather than writing over
+    /// it: the bindings it holds are unknown, not empty.
+    failed: Option<(PathBuf, String)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -563,6 +675,29 @@ impl RelayRoutes {
             .changing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let loaded = self.read_file(postage_dir);
+        let mut routes = self.inner.write().expect("relay routes lock");
+        match loaded {
+            Ok((path, by_batch)) => {
+                let n = by_batch.len();
+                routes.by_batch = by_batch;
+                routes.file = Some(path);
+                routes.failed = None;
+                Ok(n)
+            }
+            Err(e) => {
+                routes.failed = Some((postage_dir.to_path_buf(), e.clone()));
+                Err(e)
+            }
+        }
+    }
+
+    /// Parse `<postage_dir>/relays.json` into its bindings.
+    #[allow(clippy::type_complexity)]
+    fn read_file(
+        &self,
+        postage_dir: &Path,
+    ) -> Result<(PathBuf, HashMap<[u8; 32], Arc<RelayClient>>), String> {
         let path = postage_dir.join(RELAYS_FILE);
         let file: RoutesFile = match std::fs::read_to_string(&path) {
             Ok(text) => {
@@ -581,17 +716,16 @@ impl RelayRoutes {
             let client = if let Some(c) = by_url.get(&url) {
                 Arc::clone(c)
             } else {
-                let c = Arc::new(RelayClient::new(&url, self.timing).map_err(|e| e.to_string())?);
+                let c = Arc::new(
+                    RelayClient::new(&url, self.timing)
+                        .map_err(|e| format!("{}: {e}", path.display()))?,
+                );
                 by_url.insert(url.clone(), Arc::clone(&c));
                 c
             };
             by_batch.insert(id, client);
         }
-        let n = by_batch.len();
-        let mut routes = self.inner.write().expect("relay routes lock");
-        routes.by_batch = by_batch;
-        routes.file = Some(path);
-        Ok(n)
+        Ok((path, by_batch))
     }
 
     /// Bind `batch` to `url`, or unbind it with `None`, and save. This
@@ -603,10 +737,23 @@ impl RelayRoutes {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (path, mut by_batch) = {
-            let routes = self.inner.read().expect("relay routes lock");
-            let Some(path) = routes.file.clone() else {
-                return Err("relay routes are not loaded (no postage directory yet)".into());
-            };
+            let mut routes = self.inner.write().expect("relay routes lock");
+            if routes.file.is_none() {
+                // A file that failed to load is read again, so fixing it
+                // needs no restart; until it reads, it isn't overwritten.
+                let Some((dir, _)) = routes.failed.clone() else {
+                    return Err("relay routes are not loaded (no postage directory yet)".into());
+                };
+                drop(routes);
+                let (path, by_batch) = self.read_file(&dir).map_err(|e| {
+                    format!("relay routes failed to load, so none can be changed; fix or remove the file: {e}")
+                })?;
+                routes = self.inner.write().expect("relay routes lock");
+                routes.by_batch = by_batch;
+                routes.file = Some(path);
+                routes.failed = None;
+            }
+            let path = routes.file.clone().expect("loaded above");
             (path, routes.by_batch.clone())
         };
         match url {
@@ -654,6 +801,7 @@ mod tests {
         idle_timeout: Duration::from_secs(30),
         attempts: 4,
         first_backoff: Duration::from_millis(10),
+        retry_budget: Duration::from_secs(60),
     };
 
     /// What the fake relay does with a Put, by the chunk address's first
@@ -793,6 +941,84 @@ mod tests {
             client.push(addr(0x01), b"d", b"s").await,
             Err(RelayError::Unreachable(_))
         ));
+    }
+
+    /// A relay that accepts TCP and never completes the WebSocket
+    /// handshake: concurrent pushes share one dial per attempt instead of
+    /// queueing a full `connect_timeout` each behind one another.
+    #[tokio::test]
+    async fn pushes_share_a_dial_to_a_hung_relay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/chunks/stream", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::Relaxed);
+                held.push(tcp); // never answered, never closed
+            }
+        });
+        let timing = RelayTiming {
+            connect_timeout: Duration::from_millis(200),
+            attempts: 3,
+            ..FAST
+        };
+        let client = Arc::new(RelayClient::new(&url, timing).unwrap());
+        let started = tokio::time::Instant::now();
+        let pushes: Vec<_> = (0..16u8)
+            .map(|i| {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move {
+                    let mut a = addr(0x01);
+                    a[1] = i;
+                    client.push(a, b"d", b"s").await
+                })
+            })
+            .collect();
+        for push in pushes {
+            assert!(matches!(
+                push.await.unwrap(),
+                Err(RelayError::Unreachable(_))
+            ));
+        }
+        // 3 attempts of 200 ms plus 10 + 20 ms of backoff each: about
+        // 0.65 s. Serialized dials took 16 × 3 × 200 ms = 9.6 s.
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+        let dials = accepted.load(Ordering::Relaxed);
+        assert!(dials <= 6, "{dials} handshakes for 16 pushes × 3 attempts");
+    }
+
+    /// The retry budget stops new attempts: a push against a hung relay
+    /// with many attempts left still gives up once the budget is spent.
+    #[tokio::test]
+    async fn the_retry_budget_bounds_a_push() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/chunks/stream", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap().0);
+            }
+        });
+        let timing = RelayTiming {
+            connect_timeout: Duration::from_millis(200),
+            attempts: 100,
+            first_backoff: Duration::from_millis(50),
+            retry_budget: Duration::from_millis(500),
+            ..FAST
+        };
+        let client = RelayClient::new(&url, timing).unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            client.push(addr(0x01), b"d", b"s").await,
+            Err(RelayError::Unreachable(_))
+        ));
+        let elapsed = started.elapsed();
+        // At most budget + one connect_timeout.
+        assert!(elapsed < Duration::from_millis(900), "took {elapsed:?}");
     }
 
     /// A relay that answers each Put on its own task, so out of order, by
@@ -1056,6 +1282,45 @@ mod tests {
             Some("wss://a.example/chunks/stream")
         );
         assert_eq!(reloaded.url_for(&[3; 32]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `relays.json` that doesn't load is not written over: binding
+    /// says why it can't, and once the file is fixed binding reads it
+    /// again, keeping the bindings it holds.
+    #[test]
+    fn a_broken_routes_file_is_reread_not_overwritten() {
+        let dir =
+            std::env::temp_dir().join(format!("ant-relay-routes-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(RELAYS_FILE);
+        let broken = format!(
+            r#"{{"relays": {{"{}": "http://a.example/chunks/stream"}}}}"#,
+            hex::encode([1; 32])
+        );
+        std::fs::write(&file, &broken).unwrap();
+        let routes = RelayRoutes::default();
+        assert!(routes.load(&dir).is_err());
+
+        let err = routes
+            .set([2; 32], Some("wss://b.example/chunks/stream"))
+            .unwrap_err();
+        assert!(err.starts_with("relay routes failed to load"), "{err}");
+        assert!(err.contains("relays.json"), "{err}");
+        assert!(!err.contains("no postage directory"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        assert_eq!(routes.url_for(&[2; 32]), None);
+
+        std::fs::write(&file, broken.replace("http://a.example", "wss://a.example")).unwrap();
+        routes
+            .set([2; 32], Some("wss://b.example/chunks/stream"))
+            .unwrap();
+        assert_eq!(
+            routes.url_for(&[1; 32]).as_deref(),
+            Some("wss://a.example/chunks/stream")
+        );
+        let reloaded = RelayRoutes::default();
+        assert_eq!(reloaded.load(&dir), Ok(2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
