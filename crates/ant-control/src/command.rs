@@ -634,9 +634,12 @@ pub enum ControlCommand {
     /// [`ControlAck::Ok`] whose `message` is JSON
     /// `{"checked":N,"missing":["0x..",...],"unchecked":["0x..",...]}`:
     /// `missing` lists the addresses that didn't come back, `unchecked`
-    /// (deep check only, else empty) those nobody could be asked about
-    /// because every one of their closest peers was skipped by our own
-    /// accounting's admission control. An unchecked chunk is in neither
+    /// those nobody could be asked about because our own accounting's
+    /// admission control skipped every peer that could answer: all of a
+    /// deep check's closest peers, or the routed fetch's whole pool
+    /// (overdraft-starved) for an any-route check or a deep check's
+    /// confirmation (`include_shallow == false`; with it, a probe miss is
+    /// already missing). An unchecked chunk is in neither
     /// list's verdict: it isn't missing, but it wasn't seen either, so a
     /// caller that reports durability must ask again rather than count it
     /// present. Callers batch the address list to keep each ack bounded.

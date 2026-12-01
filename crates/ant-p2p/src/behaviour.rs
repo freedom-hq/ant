@@ -3457,10 +3457,13 @@ fn handle_control_command(
                     .await
                     .expect("verify gate semaphore closed");
                 let fetcher = net.fetcher(control.clone(), peers_rx);
-                // Only the deep check can leave a chunk unasked.
-                let mut unchecked = Vec::new();
+                // A chunk nobody was asked about (probes or route skipped
+                // by our own accounting) is `unchecked`, not missing.
+                let mut unchecked;
                 let missing = if probes == 0 {
-                    verify_chunks_present(&fetcher, &addresses).await
+                    let routed = verify_chunks_present(&fetcher, &addresses).await;
+                    unchecked = routed.starved;
+                    routed.missing
                 } else {
                     // Heal path: no UI to drive, so no progress sink and no
                     // cancellation. The automatic heals (`include_shallow ==
@@ -3478,6 +3481,10 @@ fn handle_control_command(
                     if include_shallow {
                         presence.probe_missing
                     } else {
+                        // A probe miss the route couldn't confirm either
+                        // way (pool starved) was asked by nobody on the
+                        // route: unchecked, not missing (R4-F1 on PR #355).
+                        unchecked.extend(presence.unconfirmed);
                         presence.confirmed_missing
                     }
                 };
@@ -8480,17 +8487,39 @@ where
 /// cancel flag ([`probe_draining_late_delivery`]).
 const PROBE_CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Outcome of the routed read-back ([`verify_chunks_present`]).
+struct RoutedPresence {
+    /// Addresses the routed download could not retrieve.
+    missing: Vec<[u8; 32]>,
+    /// Addresses whose routed download gave up with the peer pool
+    /// overdraft-starved ([`ant_retrieval::fetcher::FetchExhausted`]'s
+    /// `pool_starved`): peers it never asked because our own accounting
+    /// skipped them. On a busy relay those are the very neighbourhood
+    /// peers its own deep pushes drained, so such a miss says nothing
+    /// about the network; it is in neither set's verdict (R4-F1 on PR
+    /// #355).
+    starved: Vec<[u8; 32]>,
+}
+
 /// Read back a specific set of chunk addresses network-only and return
-/// the subset that could not be retrieved. Uses the cache-free
-/// `RoutingFetcher` (the real download path: closest-first through
-/// forwarder peers, hedged, with error backfill) and a bounded
+/// the subset that could not be retrieved, apart from those whose fetch
+/// was starved by our own accounting ([`RoutedPresence`]). Uses the
+/// cache-free `RoutingFetcher` (the real download path: closest-first
+/// through forwarder peers, hedged, with error backfill) and a bounded
 /// concurrency window so a large file's heal check doesn't open
 /// thousands of simultaneous streams. Backs the upload self-heal loop.
 async fn verify_chunks_present(
     fetcher: &ant_retrieval::RoutingFetcher,
     addresses: &[[u8; 32]],
-) -> Vec<[u8; 32]> {
+) -> RoutedPresence {
     use futures::stream::StreamExt;
+
+    /// One address's routed read-back.
+    enum Routed {
+        Present,
+        Missing,
+        Starved,
+    }
 
     const CONCURRENCY: usize = 16;
     // A chunk that hits this cap is reported unreachable, but the
@@ -8501,17 +8530,35 @@ async fn verify_chunks_present(
     // then, which is what bounds them once outside `CONCURRENCY`.
     const PER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
-    futures::stream::iter(addresses.iter().copied().map(|addr| async move {
-        let reachable = matches!(
-            tokio::time::timeout(PER_CHUNK_TIMEOUT, fetcher.fetch(addr)).await,
-            Ok(Ok(_))
-        );
-        (addr, reachable)
-    }))
-    .buffer_unordered(CONCURRENCY)
-    .filter_map(|(addr, reachable)| async move { (!reachable).then_some(addr) })
-    .collect()
-    .await
+    let routed: Vec<([u8; 32], Routed)> =
+        futures::stream::iter(addresses.iter().copied().map(|addr| async move {
+            let outcome = match tokio::time::timeout(PER_CHUNK_TIMEOUT, fetcher.fetch(addr)).await {
+                Ok(Ok(_)) => Routed::Present,
+                Ok(Err(e))
+                    if ant_retrieval::fetcher::FetchExhausted::find(&*e)
+                        .is_some_and(|x| x.pool_starved) =>
+                {
+                    Routed::Starved
+                }
+                _ => Routed::Missing,
+            };
+            (addr, outcome)
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect()
+        .await;
+    let mut out = RoutedPresence {
+        missing: Vec::new(),
+        starved: Vec::new(),
+    };
+    for (addr, outcome) in routed {
+        match outcome {
+            Routed::Present => {}
+            Routed::Missing => out.missing.push(addr),
+            Routed::Starved => out.starved.push(addr),
+        }
+    }
+    out
 }
 
 /// Outcome of the two-stage deep presence check
@@ -8535,10 +8582,19 @@ async fn verify_chunks_present(
 ///   present to a caller that only looks at those; one that must not
 ///   call an unasked chunk present (the relay's durability verdict)
 ///   treats it as inconclusive and asks again later.
+/// - `unconfirmed` is the subset of `probe_missing` whose routed
+///   confirmation gave up with its pool overdraft-starved
+///   ([`RoutedPresence::starved`]): the route skipped the peers our own
+///   accounting had drained, so whether any route serves it is unknown.
+///   It is not in `confirmed_missing`; a caller keying on that set must
+///   treat it like `unchecked` (R4-F1 on PR #355). A caller keying on
+///   `probe_missing` has its answer already: a neighbourhood peer did
+///   say "not there".
 struct DeepPresence {
     probe_missing: Vec<[u8; 32]>,
     confirmed_missing: Vec<[u8; 32]>,
     unchecked: Vec<[u8; 32]>,
+    unconfirmed: Vec<[u8; 32]>,
 }
 
 /// Deep read-back: for each address, first probe its `probes` closest
@@ -8670,6 +8726,7 @@ async fn verify_chunks_present_deep(
             probe_missing,
             confirmed_missing: Vec::new(),
             unchecked,
+            unconfirmed: Vec::new(),
         };
     }
     debug!(
@@ -8678,11 +8735,12 @@ async fn verify_chunks_present_deep(
         checked = addresses.len(),
         "deep probes missed some chunks; confirming via routed fetch before declaring genuinely missing",
     );
-    let confirmed_missing = verify_chunks_present(fetcher, &probe_missing).await;
+    let routed = verify_chunks_present(fetcher, &probe_missing).await;
     DeepPresence {
         probe_missing,
-        confirmed_missing,
+        confirmed_missing: routed.missing,
         unchecked,
+        unconfirmed: routed.starved,
     }
 }
 
@@ -8954,7 +9012,10 @@ async fn verify_propagation_deep(
     // (or is gone), so a third party routing closest-first can't get it.
     let neighbourhood_missing = presence.probe_missing.len();
     // Leaves genuinely unreachable from any route (the hard "not
-    // retrievable" basis); a subset of `neighbourhood_missing`.
+    // retrievable" basis); a subset of `neighbourhood_missing`. A probe
+    // miss whose route was starved by our own accounting
+    // (`presence.unconfirmed`) isn't proven unreachable, so it counts
+    // below as shallow: a neighbourhood miss, not a lost leaf.
     let missing = presence.confirmed_missing;
     // Leaves that exist but only via the uploader's privileged routed
     // link, not their own closest peers — present yet not durably placed.
@@ -16785,5 +16846,61 @@ mod tests {
         assert_eq!(presence.probe_missing, Vec::<[u8; 32]>::new());
         assert_eq!(presence.confirmed_missing, Vec::<[u8; 32]>::new());
         assert_eq!(presence.unchecked, vec![addr]);
+    }
+
+    /// A probe miss whose routed confirmation skips the same saturated
+    /// peers and gives up starved was never asked about by the route: it
+    /// must come back `unconfirmed`, not in `confirmed_missing`, or the
+    /// relay heal re-pushes it and finally settles it lost although its
+    /// neighbourhood was never asked (R4-F1 on PR #355). The probes reach
+    /// one unsaturated peer (which can't serve it); the route only knows
+    /// the saturated ones, so it skips every peer it has. With no peer
+    /// saturated, the route's miss is not starved and confirms the probe.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_miss_whose_route_is_starved_is_unconfirmed() {
+        use ant_retrieval::accounting::Accounting;
+        for saturate in [true, false] {
+            let accounting = Arc::new(Accounting::new());
+            let peers: Vec<(PeerId, Overlay)> =
+                (0..4u8).map(|i| (PeerId::random(), [i; 32])).collect();
+            let routed: Vec<(PeerId, Overlay)> = peers[..3].to_vec();
+            if saturate {
+                for (peer, _) in &routed {
+                    accounting.debit(*peer, u64::MAX / 4);
+                }
+            }
+            let net = VerifyNet {
+                inflight: Arc::new(Semaphore::new(RETRIEVAL_INFLIGHT_CAP)),
+                payment_notify: None,
+                accounting: Some(accounting),
+                verify_gate: Arc::new(Semaphore::new(1)),
+            };
+            let control = libp2p_stream::Behaviour::default().new_control();
+            let (_peers_tx, peers_rx) = watch::channel(if saturate { routed } else { Vec::new() });
+            let fetcher = net.fetcher(control.clone(), peers_rx);
+            // An address nobody holds.
+            let addr = [0x5a; 32];
+            let presence = verify_chunks_present_deep(
+                &control,
+                &peers,
+                &fetcher,
+                &[addr],
+                4,
+                &net,
+                None,
+                0,
+                None,
+            )
+            .await;
+            assert_eq!(presence.probe_missing, vec![addr], "saturate={saturate}");
+            assert_eq!(presence.unchecked, Vec::<[u8; 32]>::new());
+            if saturate {
+                assert_eq!(presence.confirmed_missing, Vec::<[u8; 32]>::new());
+                assert_eq!(presence.unconfirmed, vec![addr]);
+            } else {
+                assert_eq!(presence.confirmed_missing, vec![addr]);
+                assert_eq!(presence.unconfirmed, Vec::<[u8; 32]>::new());
+            }
+        }
     }
 }

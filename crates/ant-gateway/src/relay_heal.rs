@@ -17,10 +17,13 @@
 //!    settle, up to [`MAX_REPUSH_ROUNDS`] times; after that they are
 //!    **missing**. A read-back that can't run (no peers, a timeout) uses
 //!    up no round: the chunks it didn't reach are tried again later, and
-//!    the ones it did reach are settled. So is a chunk nobody could be
-//!    asked about (every one of its closest peers skipped by the node's
-//!    own accounting): it is not durable until a read-back reaches it. A
-//!    chunk whose read-backs go on
+//!    the ones it did reach are settled. A chunk nobody could be asked
+//!    about is not settled either but tried again later, like one the
+//!    read-back didn't reach: every one of its closest peers was skipped
+//!    by the node's own accounting, or its probes missed and the routed
+//!    confirmation skipped its peers the same way. It is not durable,
+//!    nor missing, until a read-back reaches it. A chunk whose read-backs
+//!    go on
 //!    being inconclusive for [`HealTiming::max_wait`] after the first one
 //!    is given up on (**unknown**, counted as expired); time it only
 //!    waited, or the relay was down, doesn't count.
@@ -234,8 +237,10 @@ pub struct HealStatus {
     /// Chunks pushed but not checked: the queue was full (on disk, in
     /// memory, or the writer's channel), or writing them to it failed.
     pub skipped: u64,
-    /// Read-backs that couldn't run (no peers, a timeout); their chunks
-    /// were tried again later.
+    /// Read-backs that couldn't run (no peers, a timeout), or that left
+    /// chunks unchecked because the node's own accounting skipped every
+    /// peer that could answer for them (a busy relay's overdraft
+    /// saturation, not connectivity); those chunks were tried again later.
     pub inconclusive: u64,
     /// Chunks given up on after [`HealTiming::max_wait`] of inconclusive
     /// read-backs; they answer `unknown`.
@@ -1139,7 +1144,8 @@ struct ReadBack {
     /// Asked about and didn't come back.
     missing: HashSet<[u8; 32]>,
     /// Nobody could be asked about: every one of their closest peers was
-    /// skipped by the node's own accounting. Neither present nor missing.
+    /// skipped by the node's own accounting, or the routed confirmation of
+    /// their probe miss was. Neither present nor missing.
     unchecked: HashSet<[u8; 32]>,
     /// How many leading addresses the read-back got to: all of them
     /// unless one of its batches couldn't run.
