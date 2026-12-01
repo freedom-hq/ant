@@ -3449,7 +3449,9 @@ fn handle_control_command(
             let peers_rx = state.peers_watch.subscribe();
             let control = control.clone();
             let net = VerifyNet::from_state(state);
-            tokio::spawn(async move {
+            // Abandoned by its caller, the read-back stops (see
+            // `answer_unless_abandoned`).
+            tokio::spawn(answer_unless_abandoned(ack, async move {
                 // Serialise with any other in-flight verification (see
                 // `SwarmState::verify_gate`).
                 let _gate = net
@@ -3503,10 +3505,10 @@ fn handle_control_command(
                     "unchecked": hexes(&unchecked),
                     "unconfirmed": hexes(&unconfirmed),
                 });
-                let _ = ack.send(ControlAck::Ok {
+                ControlAck::Ok {
                     message: body.to_string(),
-                });
-            });
+                }
+            }));
         }
         ControlCommand::PushChunk {
             wire,
@@ -8529,6 +8531,26 @@ struct RoutedPresence {
     /// about the network; it is in neither set's verdict (R4-F1 on PR
     /// #355).
     starved: Vec<[u8; 32]>,
+}
+
+/// Answers `ack` with `work`'s reply, unless the caller stops waiting
+/// first: a caller that gives up drops its receiver, and `work` is then
+/// dropped too, with whatever it holds. `VerifyChunksPresent` runs its
+/// read-back this way. Its callers give up after a timeout (the relay
+/// heal's and the upload heal's) or on an aborted upload heal. Left to
+/// run, an abandoned read-back would go on paying for probes whose answer
+/// nobody reads, and hold `verify_gate` against the caller's next try
+/// (R6-M1 on PR #355).
+async fn answer_unless_abandoned(
+    mut ack: oneshot::Sender<ControlAck>,
+    work: impl std::future::Future<Output = ControlAck>,
+) {
+    tokio::select! {
+        reply = work => {
+            let _ = ack.send(reply);
+        }
+        () = ack.closed() => {}
+    }
 }
 
 /// Read back a specific set of chunk addresses network-only and return
@@ -17015,6 +17037,72 @@ mod tests {
                 assert_eq!(presence.confirmed_missing, vec![addr]);
                 assert_eq!(presence.unconfirmed, Vec::<[u8; 32]>::new());
             }
+        }
+    }
+
+    /// A read-back whose caller stops waiting stops too, and gives the
+    /// verify gate back at once (R6-M1 on PR #355). Four silent peers keep
+    /// the probes waiting out their 15 s timeout. With the receiver
+    /// dropped, the gate is free again within a second; with the caller
+    /// still waiting, the same read-back still holds it then.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_read_back_stops_and_frees_the_verify_gate() {
+        for abandon in [true, false] {
+            let peers: Vec<(PeerId, Overlay)> =
+                (0..4u8).map(|i| (PeerId::random(), [i; 32])).collect();
+            let net = VerifyNet {
+                inflight: Arc::new(Semaphore::new(RETRIEVAL_INFLIGHT_CAP)),
+                payment_notify: None,
+                accounting: None,
+                verify_gate: Arc::new(Semaphore::new(1)),
+            };
+            let gate = net.verify_gate.clone();
+            let control = libp2p_stream::Behaviour::default().new_control();
+            let (_peers_tx, peers_rx) = watch::channel(peers.clone());
+            let (ack, rx) = oneshot::channel();
+            // What `VerifyChunksPresent`'s task runs, its JSON answer aside.
+            let task = tokio::spawn(answer_unless_abandoned(ack, async move {
+                let _gate = net.verify_gate.clone().acquire_owned().await.unwrap();
+                let fetcher = net.fetcher(control.clone(), peers_rx);
+                let _presence = verify_chunks_present_deep(
+                    &control,
+                    &peers,
+                    &fetcher,
+                    &[[0x02; 32]],
+                    4,
+                    &net,
+                    None,
+                    0,
+                    None,
+                )
+                .await;
+                ControlAck::Ok {
+                    message: String::new(),
+                }
+            }));
+            for _ in 0..100 {
+                if gate.available_permits() == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(gate.available_permits(), 0, "the read-back holds the gate");
+
+            let mut rx = Some(rx);
+            if abandon {
+                rx = None;
+            }
+            let freed = tokio::time::timeout(std::time::Duration::from_secs(1), gate.acquire())
+                .await
+                .is_ok();
+            assert_eq!(freed, abandon, "abandon={abandon}");
+
+            drop(rx);
+            tokio::time::timeout(std::time::Duration::from_secs(1), task)
+                .await
+                .expect("the read-back ends once nobody waits for it")
+                .unwrap();
+            assert_eq!(gate.available_permits(), 1);
         }
     }
 
