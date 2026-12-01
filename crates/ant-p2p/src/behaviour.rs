@@ -3457,6 +3457,8 @@ fn handle_control_command(
                     .await
                     .expect("verify gate semaphore closed");
                 let fetcher = net.fetcher(control.clone(), peers_rx);
+                // Only the deep check can leave a chunk unasked.
+                let mut unchecked = Vec::new();
                 let missing = if probes == 0 {
                     verify_chunks_present(&fetcher, &addresses).await
                 } else {
@@ -3472,18 +3474,22 @@ fn handle_control_command(
                         &control, &peers, &fetcher, &addresses, probes, &net, None, 0, None,
                     )
                     .await;
+                    unchecked = presence.unchecked;
                     if include_shallow {
                         presence.probe_missing
                     } else {
                         presence.confirmed_missing
                     }
                 };
+                let hexes = |set: &[[u8; 32]]| {
+                    set.iter()
+                        .map(|a| format!("0x{}", hex::encode(a)))
+                        .collect::<Vec<_>>()
+                };
                 let body = serde_json::json!({
                     "checked": addresses.len(),
-                    "missing": missing
-                        .iter()
-                        .map(|a| format!("0x{}", hex::encode(a)))
-                        .collect::<Vec<_>>(),
+                    "missing": hexes(&missing),
+                    "unchecked": hexes(&unchecked),
                 });
                 let _ = ack.send(ControlAck::Ok {
                     message: body.to_string(),
@@ -8523,9 +8529,16 @@ async fn verify_chunks_present(
 ///   i.e. no route serves it at all. This is the only safe basis for a
 ///   re-push (re-pushing a merely-shallow chunk from probe noise was the
 ///   regression that motivated the routed confirmation pass).
+/// - `unchecked` is neither: every one of the leaf's closest peers was
+///   skipped by admission control (`answered == 0`, see [`LeafProbe`]),
+///   so nobody was asked. It is in neither list above, so it reads as
+///   present to a caller that only looks at those; one that must not
+///   call an unasked chunk present (the relay's durability verdict)
+///   treats it as inconclusive and asks again later.
 struct DeepPresence {
     probe_missing: Vec<[u8; 32]>,
     confirmed_missing: Vec<[u8; 32]>,
+    unchecked: Vec<[u8; 32]>,
 }
 
 /// Deep read-back: for each address, first probe its `probes` closest
@@ -8586,8 +8599,16 @@ async fn verify_chunks_present_deep(
     const CONCURRENCY: usize = 16;
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+    /// One leaf's probe outcome.
+    enum Probed {
+        Present,
+        Missing,
+        /// Every candidate skipped by admission control: nobody asked.
+        Unchecked,
+    }
+
     let checked = Arc::new(AtomicUsize::new(0));
-    let probe_missing: Vec<[u8; 32]> =
+    let probed: Vec<([u8; 32], Probed)> =
         futures::stream::iter(addresses.iter().copied().map(|addr| {
             let checked = checked.clone();
             let progress = progress.clone();
@@ -8596,7 +8617,7 @@ async fn verify_chunks_present_deep(
                 if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                     // Skip remaining work; not flagged so the partial set stays
                     // clean (discarded by the caller on cancel anyway).
-                    return (addr, true);
+                    return (addr, Probed::Present);
                 }
                 let probe = probe_leaf_sources(
                     control,
@@ -8618,21 +8639,37 @@ async fn verify_chunks_present_deep(
                 // Flag as a probe miss only when we actually reached at
                 // least one of its closest peers and none had it. If every
                 // candidate was admission-control-saturated (`answered ==
-                // 0`) we learned nothing — treat it as present (unknown) so
-                // our own spent budget can't manufacture shallow chunks.
-                let present = probe.hits > 0 || probe.answered == 0;
-                (addr, present)
+                // 0`) we learned nothing: it is reported `unchecked`, never
+                // as a miss, so our own spent budget can't manufacture
+                // shallow chunks (and never as a verified hit either).
+                let outcome = if probe.hits > 0 {
+                    Probed::Present
+                } else if probe.answered == 0 {
+                    Probed::Unchecked
+                } else {
+                    Probed::Missing
+                };
+                (addr, outcome)
             }
         }))
         .buffer_unordered(CONCURRENCY)
-        .filter_map(|(addr, present)| async move { (!present).then_some(addr) })
         .collect()
         .await;
+    let mut probe_missing = Vec::new();
+    let mut unchecked = Vec::new();
+    for (addr, outcome) in probed {
+        match outcome {
+            Probed::Present => {}
+            Probed::Missing => probe_missing.push(addr),
+            Probed::Unchecked => unchecked.push(addr),
+        }
+    }
 
     if probe_missing.is_empty() {
         return DeepPresence {
             probe_missing,
             confirmed_missing: Vec::new(),
+            unchecked,
         };
     }
     debug!(
@@ -8645,6 +8682,7 @@ async fn verify_chunks_present_deep(
     DeepPresence {
         probe_missing,
         confirmed_missing,
+        unchecked,
     }
 }
 
@@ -16715,5 +16753,37 @@ mod tests {
         state.prune_dial_backoff(later);
         assert!(!state.dial_backoff.contains_key(&gossiped));
         assert!(state.dial_backoff.contains_key(&fresh));
+    }
+
+    /// A chunk whose closest peers are all past our own overdraft limit
+    /// can't be probed at all. It must not read as present to a caller
+    /// that reports durability (the relay heal): it comes back
+    /// `unchecked`, in neither missing list.
+    #[tokio::test]
+    async fn a_chunk_whose_closest_peers_are_all_saturated_is_unchecked() {
+        use ant_retrieval::accounting::Accounting;
+        let accounting = Arc::new(Accounting::new());
+        let peers: Vec<(PeerId, Overlay)> = (0..4u8).map(|i| (PeerId::random(), [i; 32])).collect();
+        for (peer, _) in &peers {
+            accounting.debit(*peer, u64::MAX / 4);
+            assert!(accounting.try_reserve(*peer, 1).is_none());
+        }
+        let net = VerifyNet {
+            inflight: Arc::new(Semaphore::new(RETRIEVAL_INFLIGHT_CAP)),
+            payment_notify: None,
+            accounting: Some(accounting),
+            verify_gate: Arc::new(Semaphore::new(1)),
+        };
+        let control = libp2p_stream::Behaviour::default().new_control();
+        let (_peers_tx, peers_rx) = watch::channel(peers.clone());
+        let fetcher = net.fetcher(control.clone(), peers_rx);
+        // An address nobody holds.
+        let addr = [0x5a; 32];
+        let presence =
+            verify_chunks_present_deep(&control, &peers, &fetcher, &[addr], 4, &net, None, 0, None)
+                .await;
+        assert_eq!(presence.probe_missing, Vec::<[u8; 32]>::new());
+        assert_eq!(presence.confirmed_missing, Vec::<[u8; 32]>::new());
+        assert_eq!(presence.unchecked, vec![addr]);
     }
 }

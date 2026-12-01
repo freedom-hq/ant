@@ -630,10 +630,16 @@ pub enum ControlCommand {
         ack: oneshot::Sender<ControlAck>,
     },
     /// Read-back presence check for a specific set of chunk addresses.
-    /// Backs the upload self-heal loop. The ack is a [`ControlAck::Ok`]
-    /// whose `message` is JSON `{"checked":N,"missing":["0x..",...]}`
-    /// listing the addresses that didn't come back. Callers batch the
-    /// address list to keep each ack bounded.
+    /// Backs the upload self-heal loop and the relay's heal. The ack is a
+    /// [`ControlAck::Ok`] whose `message` is JSON
+    /// `{"checked":N,"missing":["0x..",...],"unchecked":["0x..",...]}`:
+    /// `missing` lists the addresses that didn't come back, `unchecked`
+    /// (deep check only, else empty) those nobody could be asked about
+    /// because every one of their closest peers was skipped by our own
+    /// accounting's admission control. An unchecked chunk is in neither
+    /// list's verdict: it isn't missing, but it wasn't seen either, so a
+    /// caller that reports durability must ask again rather than count it
+    /// present. Callers batch the address list to keep each ack bounded.
     ///
     /// `probes` selects the presence test:
     /// * `0` — *any-route* fetch (cache-free, the same robust

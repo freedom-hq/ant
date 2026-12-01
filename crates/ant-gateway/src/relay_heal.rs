@@ -17,7 +17,10 @@
 //!    settle, up to [`MAX_REPUSH_ROUNDS`] times; after that they are
 //!    **missing**. A read-back that can't run (no peers, a timeout) uses
 //!    up no round: the chunks it didn't reach are tried again later, and
-//!    the ones it did reach are settled. A chunk whose read-backs go on
+//!    the ones it did reach are settled. So is a chunk nobody could be
+//!    asked about (every one of its closest peers skipped by the node's
+//!    own accounting): it is not durable until a read-back reaches it. A
+//!    chunk whose read-backs go on
 //!    being inconclusive for [`HealTiming::max_wait`] after the first one
 //!    is given up on (**unknown**, counted as expired); time it only
 //!    waited, or the relay was down, doesn't count.
@@ -36,7 +39,7 @@
 //! chunks it verified before; chunks still queued are picked up again from
 //! disk.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,9 +365,24 @@ pub struct RelayHeal {
     inconclusive: AtomicU64,
     expired: AtomicU64,
     seq: AtomicU64,
+    /// What each closed segment added to `queued_chunks`/`queued_bytes`,
+    /// by its seq, so taking it out subtracts exactly that and names the
+    /// chunks to let go of if it can no longer be read.
+    segments: Mutex<HashMap<u64, Counted>>,
+    /// Segments done with (healed, or given up on) whose file couldn't be
+    /// removed: not healed again in this run.
+    dropped: Mutex<HashSet<u64>>,
     /// When this run started: a segment's inconclusive read-backs from an
     /// earlier run don't count towards [`HealTiming::max_wait`].
     started_ms: u64,
+}
+
+/// What one segment on disk added to the queue counters.
+struct Counted {
+    bytes: u64,
+    /// Its chunks; `None` for one that couldn't be read at start-up, whose
+    /// size alone was counted.
+    addresses: Option<Vec<[u8; 32]>>,
 }
 
 impl std::fmt::Debug for RelayHeal {
@@ -413,6 +431,8 @@ impl RelayHeal {
             inconclusive: AtomicU64::new(0),
             expired: AtomicU64::new(0),
             seq: AtomicU64::new(0),
+            segments: Mutex::new(HashMap::new()),
+            dropped: Mutex::new(HashSet::new()),
             started_ms: unix_ms(),
         };
 
@@ -437,7 +457,7 @@ impl RelayHeal {
                 }
                 continue;
             }
-            let segment = if let Some(seq) = name
+            let (segment, seq) = if let Some(seq) = name
                 .strip_suffix(".open")
                 .and_then(|s| s.strip_prefix('w'))
                 .and_then(|s| s.parse::<u64>().ok())
@@ -450,10 +470,10 @@ impl RelayHeal {
                     tracing::warn!(target: "ant_gateway", error = %e, path = %path.display(), "relay heal: cannot close a segment a previous run left open; its chunks are not checked");
                     continue;
                 }
-                closed
+                (closed, seq)
             } else if let Some(seg) = SegmentName::parse(name) {
                 max_seq = max_seq.max(seg.seq);
-                path
+                (path, seg.seq)
             } else {
                 continue;
             };
@@ -462,19 +482,20 @@ impl RelayHeal {
                 Err(e) => {
                     // The healer tries it when it is due, and drops it if
                     // it stays unreadable. Its size is counted in, as
-                    // either takes it out; its chunks can't be named.
+                    // either takes it out; its chunks can't be named
+                    // until it reads (then they are counted in too).
                     tracing::warn!(target: "ant_gateway", error = %e, path = %segment.display(), "relay heal: cannot read a queue segment; the healer will try it again");
-                    if let Ok(m) = std::fs::metadata(&segment) {
-                        heal.queued_bytes.fetch_add(m.len(), Ordering::Relaxed);
-                    }
+                    let len = std::fs::metadata(&segment).map_or(0, |m| m.len());
+                    heal.count_in(seq, len, None);
                     continue;
                 }
             };
             let records = decode_segment(&bytes);
-            heal.queued_bytes
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            heal.queued_chunks
-                .fetch_add(records.len() as u64, Ordering::Relaxed);
+            heal.count_in(
+                seq,
+                bytes.len() as u64,
+                Some(records.iter().map(|r| r.address).collect()),
+            );
             let mut verdicts = heal.verdicts.lock().expect("heal lock");
             for r in &records {
                 // Past `max_verdicts` a chunk is still healed, but answers
@@ -657,6 +678,15 @@ impl RelayHeal {
             if let Err(e) = std::fs::rename(&path, &closed) {
                 tracing::warn!(target: "ant_gateway", error = %e, "relay heal: cannot close a queue segment; its chunks are not checked");
                 self.drop_open(&path, &addresses, counted);
+            } else {
+                // Counted in as it was written.
+                self.segments.lock().expect("heal lock").insert(
+                    seq,
+                    Counted {
+                        bytes: counted,
+                        addresses: Some(addresses),
+                    },
+                );
             }
             return;
         }
@@ -693,10 +723,47 @@ impl RelayHeal {
             self.unqueue(records.iter().map(|r| r.address));
             return;
         }
-        self.queued_bytes
-            .fetch_add(kept.len() as u64, Ordering::Relaxed);
-        self.queued_chunks
-            .fetch_add(records.len() as u64, Ordering::Relaxed);
+        self.count_in(
+            seq,
+            kept.len() as u64,
+            Some(records.iter().map(|r| r.address).collect()),
+        );
+    }
+
+    /// Count a closed segment's `bytes` and chunks into the queue.
+    fn count_in(&self, seq: u64, bytes: u64, addresses: Option<Vec<[u8; 32]>>) {
+        self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(a) = &addresses {
+            self.queued_chunks
+                .fetch_add(a.len() as u64, Ordering::Relaxed);
+        }
+        self.segments
+            .lock()
+            .expect("heal lock")
+            .insert(seq, Counted { bytes, addresses });
+    }
+
+    /// Take segment `seq` out of the queue counters, exactly as it was
+    /// counted in (nothing for one that never was: a file put in the
+    /// directory after start-up). Its chunks, if they were known.
+    fn count_out(&self, seq: u64) -> Option<Vec<[u8; 32]>> {
+        let counted = self.segments.lock().expect("heal lock").remove(&seq)?;
+        sub(&self.queued_bytes, counted.bytes);
+        if let Some(a) = &counted.addresses {
+            sub(&self.queued_chunks, a.len() as u64);
+        }
+        counted.addresses
+    }
+
+    /// Done with segment `seq` at `path`: out of the counters, and its
+    /// file removed; one that can't be is left alone in this run.
+    fn retire(&self, path: &Path, seq: u64, failure: &str) -> Option<Vec<[u8; 32]>> {
+        let addresses = self.count_out(seq);
+        if let Err(e) = std::fs::remove_file(path) {
+            tracing::warn!(target: "ant_gateway", error = %e, path = %path.display(), "relay heal: {failure}; leaving it until the next start");
+            self.dropped.lock().expect("heal lock").insert(seq);
+        }
+        addresses
     }
 
     /// Give up on an open segment that can't be closed: none of its
@@ -740,6 +807,10 @@ impl RelayHeal {
                 (seg.due_ms <= now).then(|| (e.path(), seg))
             })
             .collect();
+        {
+            let dropped = self.dropped.lock().expect("heal lock");
+            due.retain(|(_, s)| !dropped.contains(&s.seq));
+        }
         due.sort_by_key(|(_, s)| (s.due_ms, s.seq));
         due
     }
@@ -766,26 +837,47 @@ impl RelayHeal {
                 return true;
             }
             Err(e) => {
-                tracing::warn!(target: "ant_gateway", error = %e, path = %path.display(), "relay heal: cannot read a queue segment; dropping it");
-                // Its chunks can't be named; their `pending` lapses after
-                // `remember`.
-                let len = std::fs::metadata(path).map_or(0, |m| m.len());
-                if std::fs::remove_file(path).is_ok() {
-                    sub(&self.queued_bytes, len);
+                tracing::warn!(target: "ant_gateway", error = %e, path = %path.display(), "relay heal: cannot read a queue segment; giving up on its chunks");
+                // Its chunks, if it was read when it was counted in, are
+                // let go of; one never read can't name them, and their
+                // `pending` lapses after `remember`.
+                let lost = self
+                    .retire(path, seg.seq, "cannot remove an unreadable queue segment")
+                    .unwrap_or_default();
+                self.expired.fetch_add(lost.len() as u64, Ordering::Relaxed);
+                let mut verdicts = self.verdicts.lock().expect("heal lock");
+                for a in &lost {
+                    verdicts.clear_pending(a);
                 }
                 return true;
             }
         };
         let records = decode_segment(&bytes);
+        let addresses: Vec<[u8; 32]> = records.iter().map(|r| r.address).collect();
+        self.count_chunks_in(seg.seq, &addresses);
         if records.is_empty() {
             // A segment a crash left before its first record.
-            self.remove_segment(path, &bytes, 0);
+            self.remove_segment(path, seg.seq);
             return true;
         }
-        let addresses: Vec<[u8; 32]> = records.iter().map(|r| r.address).collect();
 
-        let (missing, checked) = read_back(commands, &addresses).await;
-        let (done, rest) = records.split_at(checked);
+        let ReadBack {
+            missing,
+            unchecked,
+            checked,
+        } = read_back(commands, &addresses).await;
+        // Chunks a read-back didn't reach: past the batch it stopped at,
+        // and any nobody could be asked about. Neither is settled.
+        let reached = checked == records.len();
+        let (done, rest): (Vec<HealRecord>, Vec<HealRecord>) = {
+            let (asked, not_reached) = records.split_at(checked);
+            let (done, mut rest): (Vec<_>, Vec<_>) = asked
+                .iter()
+                .cloned()
+                .partition(|r| !unchecked.contains(&r.address));
+            rest.extend_from_slice(not_reached);
+            (done, rest)
+        };
         // Only chunks that went on getting inconclusive read-backs for
         // `max_wait` expire: the clock starts at the first one, so a
         // segment that merely waited (a relay down, a backlog) is still
@@ -794,20 +886,22 @@ impl RelayHeal {
         let rest_since = failing_since.unwrap_or_else(unix_ms);
         if !rest.is_empty() {
             self.inconclusive.fetch_add(1, Ordering::Relaxed);
-            tracing::info!(target: "ant_gateway", chunks = records.len(), checked, "relay heal: read-back inconclusive; trying the rest again later");
+            tracing::info!(target: "ant_gateway", chunks = records.len(), checked, unchecked = unchecked.len(), "relay heal: read-back inconclusive; trying the rest again later");
             if failing_since.is_none() {
                 // The clock starts now: renew their `pending`, so it isn't
                 // forgotten before they are given up on.
                 let now = unix_ms();
                 let mut verdicts = self.verdicts.lock().expect("heal lock");
-                for r in rest {
+                for r in &rest {
                     verdicts.set_pending(r.address, now);
                 }
             }
         }
         if done.is_empty() && !expire_rest {
             self.reschedule(path, seg, rest_since);
-            return false;
+            // Chunks only nobody could be asked about don't hold up the
+            // next segment; a read-back that couldn't run does.
+            return reached;
         }
 
         let now = unix_ms();
@@ -815,7 +909,7 @@ impl RelayHeal {
         {
             let mut usage = self.usage.lock().expect("heal lock");
             let mut verdicts = self.verdicts.lock().expect("heal lock");
-            for r in done {
+            for r in &done {
                 let u = usage.entry(r.batch()).or_default();
                 u.chunks_read_back += 1;
                 if !missing.contains(&r.address) {
@@ -845,7 +939,7 @@ impl RelayHeal {
             tracing::warn!(target: "ant_gateway", chunks = rest.len(), "relay heal: no conclusive read-back in time; giving up on these chunks");
             self.expired.fetch_add(rest.len() as u64, Ordering::Relaxed);
             let mut verdicts = self.verdicts.lock().expect("heal lock");
-            for r in rest {
+            for r in &rest {
                 verdicts.clear_pending(&r.address);
             }
         } else if !rest.is_empty() {
@@ -855,7 +949,7 @@ impl RelayHeal {
                 later,
                 seg.round,
                 rest_since,
-                rest,
+                &rest,
                 "cannot put back unchecked chunks; not checking them",
             );
         }
@@ -870,8 +964,31 @@ impl RelayHeal {
                 "cannot queue re-pushed chunks; not checking them again",
             );
         }
-        self.remove_segment(path, &bytes, records.len());
-        rest.is_empty()
+        self.remove_segment(path, seg.seq);
+        reached
+    }
+
+    /// A segment counted in by size alone (unreadable at start-up) that
+    /// reads now: count its chunks in too, and mark them queued, so taking
+    /// it out balances.
+    fn count_chunks_in(&self, seq: u64, addresses: &[[u8; 32]]) {
+        {
+            let mut segments = self.segments.lock().expect("heal lock");
+            let Some(counted) = segments.get_mut(&seq) else {
+                return;
+            };
+            if counted.addresses.is_some() {
+                return;
+            }
+            counted.addresses = Some(addresses.to_vec());
+        }
+        self.queued_chunks
+            .fetch_add(addresses.len() as u64, Ordering::Relaxed);
+        let now = unix_ms();
+        let mut verdicts = self.verdicts.lock().expect("heal lock");
+        for a in addresses {
+            verdicts.set_pending(*a, now);
+        }
     }
 
     /// Queue `records` in a new segment. If that fails they are not
@@ -891,12 +1008,11 @@ impl RelayHeal {
             r.encode(&mut buf);
         }
         match write_file(&self.dir.join(name), &buf) {
-            Ok(()) => {
-                self.queued_bytes
-                    .fetch_add(buf.len() as u64, Ordering::Relaxed);
-                self.queued_chunks
-                    .fetch_add(records.len() as u64, Ordering::Relaxed);
-            }
+            Ok(()) => self.count_in(
+                seq,
+                buf.len() as u64,
+                Some(records.iter().map(|r| r.address).collect()),
+            ),
             Err(e) => {
                 tracing::warn!(target: "ant_gateway", error = %e, "relay heal: {failure}");
                 self.unqueue(records.iter().map(|r| r.address));
@@ -923,15 +1039,8 @@ impl RelayHeal {
         }
     }
 
-    fn remove_segment(&self, path: &Path, bytes: &[u8], records: usize) {
-        if let Err(e) = std::fs::remove_file(path) {
-            tracing::warn!(target: "ant_gateway", error = %e, "relay heal: cannot remove a healed segment");
-        } else {
-            // Saturating: a segment someone put in the directory after
-            // start-up was never counted in.
-            sub(&self.queued_bytes, bytes.len() as u64);
-            sub(&self.queued_chunks, records as u64);
-        }
+    fn remove_segment(&self, path: &Path, seq: u64) {
+        self.retire(path, seq, "cannot remove a healed segment");
     }
 
     /// Every batch with heal counters.
@@ -1025,32 +1134,46 @@ fn segment_name(due_ms: u64, round: u8, seq: u64, since_ms: u64) -> String {
     format!("{due_ms:014}-r{round}-{seq}-s{since_ms}.seg")
 }
 
-/// Read `addresses` back from the network, [`VERIFY_BATCH`] at a time,
-/// stopping at the first batch that can't run. Returns the ones that
-/// didn't come back, and how many leading addresses were checked: all of
-/// them unless the read-back was inconclusive.
-async fn read_back(
-    commands: &mpsc::Sender<ControlCommand>,
-    addresses: &[[u8; 32]],
-) -> (std::collections::HashSet<[u8; 32]>, usize) {
-    let mut missing = std::collections::HashSet::new();
-    let mut checked = 0;
-    for batch in addresses.chunks(VERIFY_BATCH) {
-        let Some(found) = verify(commands, batch).await else {
-            break;
-        };
-        missing.extend(found);
-        checked += batch.len();
-    }
-    (missing, checked)
+/// What a [`read_back`] learned.
+struct ReadBack {
+    /// Asked about and didn't come back.
+    missing: HashSet<[u8; 32]>,
+    /// Nobody could be asked about: every one of their closest peers was
+    /// skipped by the node's own accounting. Neither present nor missing.
+    unchecked: HashSet<[u8; 32]>,
+    /// How many leading addresses the read-back got to: all of them
+    /// unless one of its batches couldn't run.
+    checked: usize,
 }
 
-/// One `VerifyChunksPresent`: the addresses missing, or `None` if it
-/// couldn't run.
-async fn verify(
-    commands: &mpsc::Sender<ControlCommand>,
-    batch: &[[u8; 32]],
-) -> Option<Vec<[u8; 32]>> {
+/// Read `addresses` back from the network, [`VERIFY_BATCH`] at a time,
+/// stopping at the first batch that can't run.
+async fn read_back(commands: &mpsc::Sender<ControlCommand>, addresses: &[[u8; 32]]) -> ReadBack {
+    let mut out = ReadBack {
+        missing: HashSet::new(),
+        unchecked: HashSet::new(),
+        checked: 0,
+    };
+    for batch in addresses.chunks(VERIFY_BATCH) {
+        let Some(answer) = verify(commands, batch).await else {
+            break;
+        };
+        out.missing.extend(answer.missing);
+        out.unchecked.extend(answer.unchecked);
+        out.checked += batch.len();
+    }
+    out
+}
+
+/// One `VerifyChunksPresent`'s answer.
+#[derive(Debug, PartialEq, Eq)]
+struct Verified {
+    missing: Vec<[u8; 32]>,
+    unchecked: Vec<[u8; 32]>,
+}
+
+/// One `VerifyChunksPresent`, or `None` if it couldn't run.
+async fn verify(commands: &mpsc::Sender<ControlCommand>, batch: &[[u8; 32]]) -> Option<Verified> {
     let (ack, rx) = oneshot::channel();
     commands
         .send(ControlCommand::VerifyChunksPresent {
@@ -1074,21 +1197,30 @@ async fn verify(
     }
 }
 
-/// `VerifyChunksPresent`'s answer: `{"checked": n, "missing": ["0x…"]}`.
-fn parse_missing(message: &str) -> Option<Vec<[u8; 32]>> {
+/// `VerifyChunksPresent`'s answer: `{"checked": n, "missing": ["0x…"],
+/// "unchecked": ["0x…"]}`. A node from before `unchecked` leaves it out
+/// (it then counted those chunks present, as nothing else can tell).
+fn parse_missing(message: &str) -> Option<Verified> {
     #[derive(serde::Deserialize)]
     struct Body {
         missing: Vec<String>,
+        #[serde(default)]
+        unchecked: Vec<String>,
     }
     let body: Body = serde_json::from_str(message).ok()?;
-    body.missing
-        .iter()
-        .map(|s| {
-            let mut a = [0u8; 32];
-            hex::decode_to_slice(s.strip_prefix("0x").unwrap_or(s), &mut a).ok()?;
-            Some(a)
-        })
-        .collect()
+    let parse = |list: &[String]| -> Option<Vec<[u8; 32]>> {
+        list.iter()
+            .map(|s| {
+                let mut a = [0u8; 32];
+                hex::decode_to_slice(s.strip_prefix("0x").unwrap_or(s), &mut a).ok()?;
+                Some(a)
+            })
+            .collect()
+    };
+    Some(Verified {
+        missing: parse(&body.missing)?,
+        unchecked: parse(&body.unchecked)?,
+    })
 }
 
 /// Push `records` again with their own stamps, deep for CACs. A failed
@@ -1380,6 +1512,9 @@ mod tests {
     /// `not_ready` is set.
     struct FakeNode {
         misses: Mutex<HashMap<[u8; 32], u32>>,
+        /// Read-backs that can't ask anyone about an address (every
+        /// closest peer saturated): that many, then it is asked.
+        unchecked: Mutex<HashMap<[u8; 32], u32>>,
         not_ready: std::sync::atomic::AtomicBool,
         /// Read-back calls (counted from 0) answered `NotReady`.
         fail_calls: Mutex<std::collections::HashSet<u64>>,
@@ -1393,6 +1528,7 @@ mod tests {
     fn fake_node(misses: &[([u8; 32], u32)]) -> (mpsc::Sender<ControlCommand>, Arc<FakeNode>) {
         let node = Arc::new(FakeNode {
             misses: Mutex::new(misses.iter().copied().collect()),
+            unchecked: Mutex::new(HashMap::new()),
             not_ready: std::sync::atomic::AtomicBool::new(false),
             fail_calls: Mutex::new(std::collections::HashSet::new()),
             pushes: Mutex::new(Vec::new()),
@@ -1419,8 +1555,21 @@ mod tests {
                             });
                             continue;
                         }
+                        let mut skips = n.unchecked.lock().unwrap();
+                        let (unchecked, asked): (Vec<[u8; 32]>, Vec<[u8; 32]>) =
+                            addresses.iter().partition(|a| match skips.get_mut(*a) {
+                                Some(left) if *left > 0 => {
+                                    *left -= 1;
+                                    true
+                                }
+                                _ => false,
+                            });
+                        let unchecked: Vec<String> = unchecked
+                            .iter()
+                            .map(|a| format!("0x{}", hex::encode(a)))
+                            .collect();
                         let mut misses = n.misses.lock().unwrap();
-                        let missing: Vec<String> = addresses
+                        let missing: Vec<String> = asked
                             .iter()
                             .filter(|a| match misses.get_mut(*a) {
                                 Some(left) if *left > 0 => {
@@ -1435,6 +1584,7 @@ mod tests {
                             message: serde_json::json!({
                                 "checked": addresses.len(),
                                 "missing": missing,
+                                "unchecked": unchecked,
                             })
                             .to_string(),
                         });
@@ -1993,6 +2143,157 @@ mod tests {
             (st.queued_chunks, st.queued_bytes, st.skipped),
             (1, on_disk, 1)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chunk_nobody_could_be_asked_about_is_not_durable() {
+        let dir = temp_dir("unchecked");
+        let mut timing = fast();
+        timing.max_wait = Duration::from_secs(60);
+        let heal = RelayHeal::open(&dir, timing).unwrap();
+        let (commands, node) = fake_node(&[]);
+        // Chunk 5's closest peers are all saturated for two read-backs.
+        node.unchecked.lock().unwrap().insert([5; 32], 2);
+        tokio::spawn(heal.clone().run(commands));
+        heal.enqueue(record(4, ChunkKind::Cac));
+        heal.enqueue(record(5, ChunkKind::Cac));
+        wait_for(&heal, &[[4; 32]], Durability::Durable).await;
+        // Its neighbour in the segment is settled; it is not, nor counted.
+        assert_eq!(heal.durability(&[5; 32]), Some(Durability::Pending));
+        let u = heal.usage(&[0xbb; 32]);
+        assert_eq!((u.chunks_read_back, u.chunks_verified), (1, 1));
+        assert!(node.pushes.lock().unwrap().is_empty());
+        // Asked about at last, it is.
+        wait_for(&heal, &[[5; 32]], Durability::Durable).await;
+        let u = heal.usage(&[0xbb; 32]);
+        assert_eq!((u.chunks_read_back, u.chunks_verified), (2, 2));
+        assert!(node.verifies.load(Ordering::SeqCst) >= 3);
+        for _ in 0..100 {
+            if heal.status().queued_bytes == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = heal.status();
+        assert_eq!((st.queued_chunks, st.queued_bytes, st.expired), (0, 0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chunk_nobody_is_ever_asked_about_expires_unknown() {
+        let dir = temp_dir("unchecked-expire");
+        let mut timing = fast();
+        timing.max_wait = Duration::from_millis(200);
+        let heal = RelayHeal::open(&dir, timing).unwrap();
+        let (commands, node) = fake_node(&[]);
+        node.unchecked.lock().unwrap().insert([5; 32], u32::MAX);
+        tokio::spawn(heal.clone().run(commands));
+        heal.enqueue(record(5, ChunkKind::Cac));
+        for _ in 0..200 {
+            if heal.status().expired == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = heal.status();
+        assert_eq!((st.expired, st.queued_chunks, st.queued_bytes), (1, 0, 0));
+        assert_eq!(heal.durability(&[5; 32]), None);
+        assert_eq!(heal.usage(&[0xbb; 32]).chunks_verified, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_back_answer_without_unchecked_still_parses() {
+        let a = format!("0x{}", hex::encode([7u8; 32]));
+        assert_eq!(
+            parse_missing(&format!(r#"{{"checked":2,"missing":["{a}"]}}"#)),
+            Some(Verified {
+                missing: vec![[7; 32]],
+                unchecked: vec![],
+            })
+        );
+        assert_eq!(
+            parse_missing(&format!(
+                r#"{{"checked":2,"missing":[],"unchecked":["{a}"]}}"#
+            )),
+            Some(Verified {
+                missing: vec![],
+                unchecked: vec![[7; 32]],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_counted_segment_that_turns_unreadable_is_let_go_of_whole() {
+        let dir = temp_dir("unreadable-later");
+        let mut seg = SEGMENT_MAGIC.to_vec();
+        record(6, ChunkKind::Cac).encode(&mut seg);
+        record(7, ChunkKind::Cac).encode(&mut seg);
+        let name = segment_name(1, 0, 1, 0);
+        std::fs::write(dir.join(&name), &seg).unwrap();
+        let mut timing = fast();
+        timing.max_wait = Duration::from_millis(200);
+        let heal = RelayHeal::open(&dir, timing).unwrap();
+        assert_eq!(heal.status().queued_chunks, 2);
+        // Swapped for something that can't be read, or removed, before it
+        // is due: a directory.
+        std::fs::remove_file(dir.join(&name)).unwrap();
+        std::fs::create_dir_all(dir.join(&name).join("in")).unwrap();
+        let (commands, node) = fake_node(&[]);
+        tokio::spawn(heal.clone().run(commands));
+        for _ in 0..200 {
+            if heal.status().expired == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = heal.status();
+        assert_eq!((st.expired, st.queued_chunks, st.queued_bytes), (2, 0, 0));
+        // Its chunks are no longer pending: a re-send is queued again.
+        assert_eq!(heal.durability(&[6; 32]), None);
+        heal.enqueue(record(6, ChunkKind::Cac));
+        wait_for(&heal, &[[6; 32]], Durability::Durable).await;
+        // The file that can't be removed is left alone, not retried.
+        let verifies = node.verifies.load(Ordering::SeqCst);
+        assert!(heal.dropped.lock().unwrap().contains(&1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(heal.status().expired, 2);
+        assert_eq!(node.verifies.load(Ordering::SeqCst), verifies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_segment_unreadable_at_start_counts_its_chunks_once_it_reads() {
+        let dir = temp_dir("readable-later");
+        let mut seg = SEGMENT_MAGIC.to_vec();
+        record(6, ChunkKind::Cac).encode(&mut seg);
+        record(7, ChunkKind::Cac).encode(&mut seg);
+        let name = segment_name(1, 0, 1, 0);
+        // A directory at start-up: can't be read.
+        std::fs::create_dir_all(dir.join(&name)).unwrap();
+        // And a counted one beside it, healed after.
+        let mut other = SEGMENT_MAGIC.to_vec();
+        record(8, ChunkKind::Cac).encode(&mut other);
+        std::fs::write(dir.join(segment_name(u64::MAX / 2, 0, 2, 0)), &other).unwrap();
+        let heal = RelayHeal::open(&dir, fast()).unwrap();
+        assert_eq!(heal.status().queued_chunks, 1);
+        // Readable again before it is due.
+        std::fs::remove_dir(dir.join(&name)).unwrap();
+        std::fs::write(dir.join(&name), &seg).unwrap();
+        let (commands, _node) = fake_node(&[]);
+        let healer = tokio::spawn(heal.clone().run(commands));
+        wait_for(&heal, &[[6; 32], [7; 32]], Durability::Durable).await;
+        for _ in 0..100 {
+            if heal.status().queued_bytes == other.len() as u64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = heal.status();
+        // Only the one not yet due is still counted.
+        assert_eq!((st.queued_chunks, st.queued_bytes), (1, other.len() as u64));
+        healer.abort();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
