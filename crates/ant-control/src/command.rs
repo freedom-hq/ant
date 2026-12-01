@@ -632,14 +632,17 @@ pub enum ControlCommand {
     /// Read-back presence check for a specific set of chunk addresses.
     /// Backs the upload self-heal loop and the relay's heal. The ack is a
     /// [`ControlAck::Ok`] whose `message` is JSON
-    /// `{"checked":N,"missing":["0x..",...],"unchecked":["0x..",...]}`:
-    /// `missing` lists the addresses that didn't come back, `unchecked`
-    /// those nobody could be asked about because our own accounting's
-    /// admission control skipped every peer that could answer: all of a
-    /// deep check's closest peers, or the routed fetch's whole pool
-    /// (overdraft-starved) for an any-route check or a deep check's
-    /// confirmation (`include_shallow == false`; with it, a probe miss is
-    /// already missing). An unchecked chunk is in neither
+    /// `{"checked":N,"missing":["0x..",...],"unchecked":["0x..",...],
+    /// "unconfirmed":["0x..",...]}`: `missing` lists the addresses that
+    /// didn't come back, `unchecked` (deep check only, else empty) those
+    /// nobody could be asked about because every one of their closest
+    /// peers was skipped by our own accounting's admission control, and
+    /// `unconfirmed` those whose routed fetch (the any-route check, or a
+    /// deep check's confirmation of a probe miss when `include_shallow`
+    /// is `false`) gave up with its pool overdraft-starved, so the route
+    /// never asked the peers it skipped. An unconfirmed chunk is not in
+    /// `missing`; the upload heal re-pushes it anyway, the relay's heal
+    /// treats it as unchecked. An unchecked chunk is in neither
     /// list's verdict: it isn't missing, but it wasn't seen either, so a
     /// caller that reports durability must ask again rather than count it
     /// present. Callers batch the address list to keep each ack bounded.

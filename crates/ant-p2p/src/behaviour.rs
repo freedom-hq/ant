@@ -3457,12 +3457,15 @@ fn handle_control_command(
                     .await
                     .expect("verify gate semaphore closed");
                 let fetcher = net.fetcher(control.clone(), peers_rx);
-                // A chunk nobody was asked about (probes or route skipped
-                // by our own accounting) is `unchecked`, not missing.
-                let mut unchecked;
+                // A chunk nobody was asked about (every closest peer
+                // skipped by our own accounting) is `unchecked`; one whose
+                // routed fetch gave up with its pool overdraft-starved is
+                // `unconfirmed` (R4-F1 on PR #355). Neither is missing.
+                let mut unchecked = Vec::new();
+                let mut unconfirmed = Vec::new();
                 let missing = if probes == 0 {
                     let routed = verify_chunks_present(&fetcher, &addresses).await;
-                    unchecked = routed.starved;
+                    unconfirmed = routed.starved;
                     routed.missing
                 } else {
                     // Heal path: no UI to drive, so no progress sink and no
@@ -3479,12 +3482,11 @@ fn handle_control_command(
                     .await;
                     unchecked = presence.unchecked;
                     if include_shallow {
+                        // A probe miss is missing here whatever the route
+                        // said, so nothing is unconfirmed.
                         presence.probe_missing
                     } else {
-                        // A probe miss the route couldn't confirm either
-                        // way (pool starved) was asked by nobody on the
-                        // route: unchecked, not missing (R4-F1 on PR #355).
-                        unchecked.extend(presence.unconfirmed);
+                        unconfirmed = presence.unconfirmed;
                         presence.confirmed_missing
                     }
                 };
@@ -3497,6 +3499,7 @@ fn handle_control_command(
                     "checked": addresses.len(),
                     "missing": hexes(&missing),
                     "unchecked": hexes(&unchecked),
+                    "unconfirmed": hexes(&unconfirmed),
                 });
                 let _ = ack.send(ControlAck::Ok {
                     message: body.to_string(),
@@ -8522,13 +8525,24 @@ async fn verify_chunks_present(
     }
 
     const CONCURRENCY: usize = 16;
-    // A chunk that hits this cap is reported unreachable, but the
+    // A chunk that hits this cap is reported unreachable (missing, not
+    // starved: a fetch cut off here carries no typed error), but the
     // fetcher's in-flight requests are not dropped with it: they finish
     // in the fetcher's loser drain (within `RETRIEVE_TIMEOUT`) so a late
     // delivery's debit still reaches the accounting mirror. They keep
     // their process-wide retrieval permits (`VerifyNet::inflight`) until
     // then, which is what bounds them once outside `CONCURRENCY`.
-    const PER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+    //
+    // It outlasts one retrieval attempt (ant-retrieval's 30 s
+    // `RETRIEVE_TIMEOUT`) so a fetch whose only unskipped peer never
+    // answers still ends with the fetcher's own error, and a starved
+    // pool reads as starved rather than as a timeout (R4-F1 on PR #355;
+    // at 25 s that case was cut off first and counted missing). Worst
+    // case per 512-address batch: 32 waves of 35 s, ~19 min for a batch
+    // whose every address times out, past both the relay's and the
+    // upload heal's 10 min batch ceilings (as 25 s, ~13 min, already
+    // was); those ceilings then end the read-back inconclusive.
+    const PER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
     let routed: Vec<([u8; 32], Routed)> =
         futures::stream::iter(addresses.iter().copied().map(|addr| async move {
@@ -8587,7 +8601,9 @@ async fn verify_chunks_present(
 ///   ([`RoutedPresence::starved`]): the route skipped the peers our own
 ///   accounting had drained, so whether any route serves it is unknown.
 ///   It is not in `confirmed_missing`; a caller keying on that set must
-///   treat it like `unchecked` (R4-F1 on PR #355). A caller keying on
+///   not read it as present either (R4-F1 on PR #355). A routed fetch
+///   cut off by [`verify_chunks_present`]'s per-chunk cap is still
+///   confirmed missing: it carries no typed error to tell. A caller keying on
 ///   `probe_missing` has its answer already: a neighbourhood peer did
 ///   say "not there".
 struct DeepPresence {
@@ -16852,10 +16868,12 @@ mod tests {
     /// peers and gives up starved was never asked about by the route: it
     /// must come back `unconfirmed`, not in `confirmed_missing`, or the
     /// relay heal re-pushes it and finally settles it lost although its
-    /// neighbourhood was never asked (R4-F1 on PR #355). The probes reach
-    /// one unsaturated peer (which can't serve it); the route only knows
-    /// the saturated ones, so it skips every peer it has. With no peer
-    /// saturated, the route's miss is not starved and confirms the probe.
+    /// neighbourhood was never asked (R4-F1 on PR #355). The finding's own
+    /// shape: 3 of the chunk's 4 closest peers past our overdraft limit,
+    /// the 4th (never connected) silent, the same 4 peers for the probes
+    /// and the route. The route's one attempt runs its full 30 s timeout,
+    /// so the per-chunk cap must outlast it. With no peer saturated, the
+    /// same miss is confirmed.
     #[tokio::test(start_paused = true)]
     async fn a_probe_miss_whose_route_is_starved_is_unconfirmed() {
         use ant_retrieval::accounting::Accounting;
@@ -16863,9 +16881,10 @@ mod tests {
             let accounting = Arc::new(Accounting::new());
             let peers: Vec<(PeerId, Overlay)> =
                 (0..4u8).map(|i| (PeerId::random(), [i; 32])).collect();
-            let routed: Vec<(PeerId, Overlay)> = peers[..3].to_vec();
+            // An address nobody holds; peer 3 ([3; 32]) is its farthest.
+            let addr = [0x02; 32];
             if saturate {
-                for (peer, _) in &routed {
+                for (peer, _) in &peers[..3] {
                     accounting.debit(*peer, u64::MAX / 4);
                 }
             }
@@ -16876,10 +16895,8 @@ mod tests {
                 verify_gate: Arc::new(Semaphore::new(1)),
             };
             let control = libp2p_stream::Behaviour::default().new_control();
-            let (_peers_tx, peers_rx) = watch::channel(if saturate { routed } else { Vec::new() });
+            let (_peers_tx, peers_rx) = watch::channel(peers.clone());
             let fetcher = net.fetcher(control.clone(), peers_rx);
-            // An address nobody holds.
-            let addr = [0x5a; 32];
             let presence = verify_chunks_present_deep(
                 &control,
                 &peers,

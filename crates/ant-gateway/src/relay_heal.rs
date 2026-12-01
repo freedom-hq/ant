@@ -1204,14 +1204,20 @@ async fn verify(commands: &mpsc::Sender<ControlCommand>, batch: &[[u8; 32]]) -> 
 }
 
 /// `VerifyChunksPresent`'s answer: `{"checked": n, "missing": ["0x…"],
-/// "unchecked": ["0x…"]}`. A node from before `unchecked` leaves it out
-/// (it then counted those chunks present, as nothing else can tell).
+/// "unchecked": ["0x…"], "unconfirmed": ["0x…"]}`. An `unconfirmed`
+/// chunk (a probe miss whose routed confirmation our own accounting
+/// starved) was asked by nobody on the route either, so it counts as
+/// unchecked here. A node from before `unchecked`/`unconfirmed` leaves
+/// them out (it then counted those chunks present or missing, as
+/// nothing else can tell).
 fn parse_missing(message: &str) -> Option<Verified> {
     #[derive(serde::Deserialize)]
     struct Body {
         missing: Vec<String>,
         #[serde(default)]
         unchecked: Vec<String>,
+        #[serde(default)]
+        unconfirmed: Vec<String>,
     }
     let body: Body = serde_json::from_str(message).ok()?;
     let parse = |list: &[String]| -> Option<Vec<[u8; 32]>> {
@@ -1225,7 +1231,10 @@ fn parse_missing(message: &str) -> Option<Verified> {
     };
     Some(Verified {
         missing: parse(&body.missing)?,
-        unchecked: parse(&body.unchecked)?,
+        unchecked: parse(&body.unchecked)?
+            .into_iter()
+            .chain(parse(&body.unconfirmed)?)
+            .collect(),
     })
 }
 
@@ -2226,6 +2235,18 @@ mod tests {
             Some(Verified {
                 missing: vec![],
                 unchecked: vec![[7; 32]],
+            })
+        );
+        // A probe miss whose route our own accounting starved was asked
+        // by nobody on the route: unchecked, not missing (R4-F1 on PR #355).
+        let b = format!("0x{}", hex::encode([8u8; 32]));
+        assert_eq!(
+            parse_missing(&format!(
+                r#"{{"checked":3,"missing":[],"unchecked":["{a}"],"unconfirmed":["{b}"]}}"#
+            )),
+            Some(Verified {
+                missing: vec![],
+                unchecked: vec![[7; 32], [8; 32]],
             })
         );
     }
