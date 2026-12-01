@@ -75,9 +75,15 @@ ignore = [
     # is affected. On 4.0.0–4.1.3 the AVX-512 backend is only compiled on
     # a nightly toolchain; ant builds on stable (rust-toolchain.toml), so
     # the serial / AVX2 backends are used and the bug isn't compiled in.
-    # x25519 (noise) is x-only multiplication, unaffected in any case.
-    # Remove once libp2p moves to curve25519-dalek 5.0.1 or later.
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 AVX-512 backend, nightly-only on 4.1.3 and ant builds on stable; x25519 unaffected; dependents pin ^4" },
+    # Stable is the protection for every dependent here: x25519 (noise)
+    # is x-only multiplication and unaffected on any backend, but
+    # ed25519 (libp2p-identity, peer signatures) may be affected on
+    # AVX-512 (worst case a valid signature under an attacker-chosen
+    # public key verifies as invalid). Don't build ant on nightly or
+    # force the AVX-512 backend while this ignore stands.
+    # Remove once libp2p moves to curve25519-dalek 5.1.0 or later (the
+    # advisory's patched range; 5.0.x is still affected).
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4 AVX-512 backend, nightly-only on 4.1.3 and ant builds on stable (which also covers ed25519, which may be affected; x25519 is not); dependents pin ^4; fix is >= 5.1.0" },
 ]
 
 [licenses]
