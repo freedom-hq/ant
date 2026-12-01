@@ -845,7 +845,9 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
 /// policy admits it (listed batch, a fresh stamp, bee's full stamp
 /// check, not a repeat, rate and quota). A refusal over the rate, of a
 /// repeat still in flight or with the replay memory full is `BUSY`
-/// (retry shortly), over the daily quota `UNAVAILABLE`.
+/// (retry shortly), over the daily quota `UNAVAILABLE`; a stamp already
+/// used for other data at the address (another SOC body) is
+/// `BAD_REQUEST`.
 fn relay_stamp(
     policy: &Arc<RelayPolicy>,
     req: &pb::PutRequest,
@@ -2790,6 +2792,46 @@ mod tests {
         assert_eq!(a["chunksRepeated"], 10);
         assert_eq!(a["chunksToday"], 1);
         assert_eq!(usage["remembered"], 1);
+    }
+
+    /// A stamp signs only the address, and a single-owner chunk's
+    /// address doesn't fix its body: an older body replayed under the
+    /// stamp the owner just used is refused, not pushed and paid for
+    /// again.
+    #[tokio::test]
+    async fn another_soc_body_under_a_used_stamp_is_not_pushed_again() {
+        let (base, node, private, _) = serve_relay().await;
+        let id = [7u8; 32];
+        let (addr, newer) = soc(id, b"update B");
+        let (old_addr, older) = soc(id, b"update A");
+        assert_eq!(addr, old_addr);
+        let stamp = owner_stamp(BATCH_A, &addr);
+        let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
+        send(&mut ws, &put(&addr, &newer, &stamp, &[])).await;
+        assert_eq!(put_reply(&mut ws).await.status, Status::Ok as i32);
+
+        let (mut other, _) = connect(&base, "", &[], true).await.unwrap();
+        for _ in 0..3 {
+            send(&mut other, &put(&addr, &older, &stamp, &[])).await;
+            let p = put_reply(&mut other).await;
+            assert_eq!(
+                (p.status, p.error.as_str()),
+                (
+                    Status::BadRequest as i32,
+                    "this stamp was already used for other data at this address, re-sign the chunk"
+                )
+            );
+        }
+        // The owner's own body is still a plain repeat.
+        send(&mut other, &put(&addr, &newer, &stamp, &[])).await;
+        assert_eq!(put_reply(&mut other).await.status, Status::Ok as i32);
+        assert_eq!(node.seen().len(), 1);
+        let (_, usage) = get_json(&private, "/v0/relay").await;
+        let a = &usage["batches"][0];
+        assert_eq!(a["chunksPushed"], 1);
+        assert_eq!(a["chunksToday"], 1);
+        assert_eq!(a["chunksRefused"], 3);
+        assert_eq!(a["chunksRepeated"], 1);
     }
 
     /// A client that closes the stream while its push is in flight

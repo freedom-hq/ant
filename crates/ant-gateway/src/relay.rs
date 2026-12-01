@@ -28,11 +28,17 @@
 //! one (a neighbourhood storer, a plain `ws://` wire) could replay it to
 //! the relay and have the relay push and pay for it again, and spend the
 //! batch's rate and quota. The relay therefore remembers every chunk and
-//! stamp it admits (keyed on the chunk address, its data and the signed
-//! stamp fields: batch, index and timestamp) and answers a repeat
-//! without a push: `OK` once the first push is stored, `BUSY` while it is
-//! still in flight. A push the node has started is remembered whether
-//! or not the client stays to see it end. A failed push is held for
+//! stamp it admits (keyed on the chunk address and the signed stamp
+//! fields: batch, index and timestamp, which is all a stamp signs) and
+//! answers a repeat without a push: `OK` once the first push is stored,
+//! `BUSY` while it is still in flight. The memory also holds a hash of
+//! the chunk's data: a single-owner chunk's address doesn't fix its
+//! content, so a different body under an address and stamp already
+//! admitted (an older or newer update of the same SOC) is refused
+//! (`BAD_REQUEST`, re-sign it), neither pushed again nor answered `OK`
+//! for content the relay never pushed: one stamp, one push. A push the
+//! node has started is remembered whether or not the client stays to
+//! see it end. A failed push is held for
 //! [`FAILED_HOLD`] (repeats get `BUSY`), then forgotten so the owner can
 //! retry it; so a chunk whose push keeps failing costs at most one
 //! attempt per hold, not the batch's whole rate. To keep
@@ -40,9 +46,9 @@
 //! within [`STAMP_MAX_AGE`] of the relay's clock (and at most
 //! [`STAMP_MAX_AHEAD`] ahead of it); a client with an older stamp re-signs
 //! it, which `sign_stamp_bytes` does for the same slot with a fresh
-//! timestamp. The memory holds at most [`REPLAY_MEMO_MAX`] entries (under
-//! 100 MB), shared by every batch: about 278 chunks/s sustained across
-//! the relay (a little under three batches at the default 100/s). When it
+//! timestamp. The memory holds at most [`REPLAY_MEMO_MAX`] entries
+//! (about 170 MB), shared by every batch: about 278 chunks/s sustained
+//! across the relay (a little under three batches at the default 100/s). When it
 //! is full, new chunks get `BUSY` until entries age out, rather than
 //! evicting one and reopening its replay. It is in
 //! memory only: after a restart, a stamp still inside the window can be
@@ -126,6 +132,9 @@ pub enum RelayReject {
     /// The same chunk and stamp's push failed within [`FAILED_HOLD`];
     /// retry shortly.
     RecentlyFailed,
+    /// The address and stamp were already admitted with different
+    /// chunk data (another body of a single-owner chunk); re-sign it.
+    StampReused,
     /// The replay memory is full; retry shortly.
     Busy,
     /// Over the batch's rate; retry shortly.
@@ -143,6 +152,9 @@ impl RelayReject {
             Self::StaleStamp => "stamp timestamp is too old or in the future, re-sign the chunk",
             Self::InFlight => "this chunk and stamp are already being pushed, retry later",
             Self::RecentlyFailed => "this chunk and stamp just failed to push, retry later",
+            Self::StampReused => {
+                "this stamp was already used for other data at this address, re-sign the chunk"
+            }
             Self::Busy => "relay is busy, retry later",
             Self::RateLimited => "relay rate limit for this batch, retry later",
             Self::QuotaUsed => "relay quota for this batch is used up for today",
@@ -176,8 +188,8 @@ pub struct BatchUsage {
     pub bytes_pushed: u64,
     /// Chunks the relay admitted whose push failed.
     pub chunks_failed: u64,
-    /// Chunks refused for a bad or stale stamp, the rate limit or the
-    /// quota.
+    /// Chunks refused for a bad or stale stamp, a stamp already used
+    /// for other data at the address, the rate limit or the quota.
     pub chunks_refused: u64,
     /// Repeats of a chunk and stamp already pushed or in flight,
     /// answered without another push (a client retry, or a replay).
@@ -200,10 +212,11 @@ enum Memo {
 #[derive(Debug, Default)]
 struct RelayState {
     batches: HashMap<[u8; 32], BatchState>,
-    /// Admitted chunks and stamps (see the module doc), with the unix
-    /// nanosecond they are forgotten at: when the stamp ages out, or a
-    /// failed push's hold ends.
-    memo: HashMap<[u8; 32], (Memo, u64)>,
+    /// Admitted chunks and stamps (see the module doc and [`memo_key`]),
+    /// with the unix nanosecond they are forgotten at (when the stamp
+    /// ages out, or a failed push's hold ends) and the keccak256 of the
+    /// chunk data admitted under them.
+    memo: HashMap<[u8; 32], (Memo, u64, [u8; 32])>,
     next_sweep_ns: u64,
 }
 
@@ -248,10 +261,8 @@ impl RelayTicket {
             if pushed {
                 m.0 = Memo::Pushed;
             } else {
-                *m = (
-                    Memo::Failed,
-                    m.1.min(unix_ns.saturating_add(nanos(FAILED_HOLD))),
-                );
+                m.0 = Memo::Failed;
+                m.1 = m.1.min(unix_ns.saturating_add(nanos(FAILED_HOLD)));
             }
         }
         if let Some(b) = state.batches.get_mut(&self.batch) {
@@ -378,30 +389,39 @@ impl RelayPolicy {
             }
         };
 
+        // Hashed before the shared lock too.
+        let key = memo_key(address, stamp);
+        let data_hash = ant_crypto::keccak256(data);
         let mut guard = self.state.lock().expect("relay lock");
         let state = &mut *guard;
         if unix_ns >= state.next_sweep_ns {
-            state.memo.retain(|_, (_, expires)| *expires > unix_ns);
+            state.memo.retain(|_, (_, expires, _)| *expires > unix_ns);
             state.next_sweep_ns = unix_ns.saturating_add(nanos(MEMO_SWEEP_EVERY));
         }
-        let key = memo_key(address, stamp, data);
         let seen = state
             .memo
             .get(&key)
-            .filter(|(_, expires)| *expires > unix_ns)
-            .map(|(m, _)| *m);
+            .filter(|(_, expires, _)| *expires > unix_ns)
+            .map(|(m, _, hash)| (*m, *hash == data_hash));
         let memo_full = state.memo.len() >= REPLAY_MEMO_MAX;
         let b = self.batch_state(state, batch, &entry, now, unix_ns);
         match seen {
-            Some(Memo::Pushed) => {
+            // The stamp signs only the address: another body under it
+            // (an older or newer SOC update) is neither pushed again nor
+            // answered `OK` for content that wasn't pushed.
+            Some((_, false)) => {
+                b.usage.chunks_refused += 1;
+                return Err(RelayReject::StampReused);
+            }
+            Some((Memo::Pushed, true)) => {
                 b.usage.chunks_repeated += 1;
                 return Ok(Admission::AlreadyPushed);
             }
-            Some(Memo::InFlight) => {
+            Some((Memo::InFlight, true)) => {
                 b.usage.chunks_repeated += 1;
                 return Err(RelayReject::InFlight);
             }
-            Some(Memo::Failed) => {
+            Some((Memo::Failed, true)) => {
                 b.usage.chunks_repeated += 1;
                 return Err(RelayReject::RecentlyFailed);
             }
@@ -433,7 +453,9 @@ impl RelayPolicy {
         }
         b.tokens -= 1.0;
         b.today += 1;
-        state.memo.insert(key, (Memo::InFlight, expires_ns));
+        state
+            .memo
+            .insert(key, (Memo::InFlight, expires_ns, data_hash));
         Ok(Admission::Push(RelayTicket {
             policy: Arc::clone(self),
             batch,
@@ -702,16 +724,17 @@ fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The replay memory's key: the chunk address, its data and the signed
-/// stamp fields (batch, index, timestamp). The data matters for a
-/// single-owner chunk, whose address doesn't fix its content. The
-/// signature is left out, so a re-encoded signature over the same fields
-/// is the same entry.
-fn memo_key(address: &[u8; 32], stamp: &[u8; STAMP_SIZE], data: &[u8]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(32 + 48 + data.len());
-    input.extend_from_slice(address);
-    input.extend_from_slice(&stamp[..48]);
-    input.extend_from_slice(data);
+/// The replay memory's key: the chunk address and the signed stamp
+/// fields (batch, index, timestamp), which is everything a stamp signs.
+/// The data is not in the key: a single-owner chunk's address doesn't fix
+/// its content, so keying on it would let every body ever written to an
+/// address be pushed again under one stamp. The entry holds the data's
+/// hash instead, and another body is refused. The signature is left out,
+/// so a re-encoded signature over the same fields is the same entry.
+fn memo_key(address: &[u8; 32], stamp: &[u8; STAMP_SIZE]) -> [u8; 32] {
+    let mut input = [0u8; 32 + 48];
+    input[..32].copy_from_slice(address);
+    input[32..].copy_from_slice(&stamp[..48]);
     ant_crypto::keccak256(&input)
 }
 
@@ -1075,11 +1098,23 @@ mod tests {
         assert_eq!(policy.status().remembered, 3);
         drop(retry);
         assert_eq!(policy.status().remembered, 2);
-        // A different payload under the same address and stamp (a
-        // single-owner chunk rewritten) is a different chunk: no `OK`
-        // from the memory for content the relay never pushed.
-        assert!(!matches!(
-            policy.admit(&addr, &stamp, b"other content"),
+        // A different payload under the same address and stamp (another
+        // body of a single-owner chunk) is refused: no `OK` for content
+        // the relay never pushed, and no second push under one stamp.
+        let refused = policy.status().batches[0].usage.chunks_refused;
+        for body in [&b"other content"[..], b"yet another body"] {
+            assert_eq!(
+                policy.admit(&addr, &stamp, body).err(),
+                Some(RelayReject::StampReused)
+            );
+        }
+        let usage = policy.status().batches[0].usage;
+        assert_eq!(usage.chunks_refused, refused + 2);
+        assert_eq!(usage.chunks_pushed, 2);
+        assert_eq!(policy.status().batches[0].chunks_today, 4);
+        // The pushed body itself is still a plain repeat.
+        assert!(matches!(
+            policy.admit(&addr, &stamp, &[]),
             Ok(Admission::AlreadyPushed)
         ));
         std::fs::remove_dir_all(dir).unwrap();
