@@ -254,7 +254,8 @@ pub enum HealError {
 /// pushed out by newer chunks while it still sits on disk, and a full
 /// `pending` turns new chunks away instead ([`RelayHeal::enqueue`]).
 struct Verdicts {
-    /// Queued chunks, with when they were (re)queued.
+    /// Queued chunks, with when they were (re)queued, or their `max_wait`
+    /// clock started.
     pending: HashMap<[u8; 32], u64>,
     /// Settled chunks: `Durable` or `Missing`, with when.
     settled: HashMap<[u8; 32], (Durability, u64)>,
@@ -296,9 +297,12 @@ impl Verdicts {
         true
     }
 
-    /// `address` left the queue unchecked: it answers `unknown`.
+    /// `address` left the queue unchecked, or never got in: it answers
+    /// `unknown`.
     fn clear_pending(&mut self, address: &[u8; 32]) {
         self.pending.remove(address);
+        // Its `order` entry goes stale and is skipped.
+        self.settled.remove(address);
     }
 
     /// `address` left the queue with a verdict.
@@ -335,8 +339,9 @@ impl Verdicts {
             }
         }
         // A queued chunk leaves `pending` when the heal is done with it,
-        // well inside `remember` (`max_wait`); this only catches one a
-        // failure left behind.
+        // and its mark is renewed when its `max_wait` clock starts, so it
+        // is given up on well inside `remember`; this only catches one a
+        // failure left behind, or a backlog longer than `remember`.
         self.pending.retain(|_, at| *at >= cutoff_ms);
     }
 }
@@ -376,9 +381,12 @@ impl RelayHeal {
     /// run left there: open segments are closed, and every queued chunk
     /// is pending again (up to [`HealTiming::max_verdicts`]; past it a
     /// chunk is still healed but answers `unknown` until it settles). Only
-    /// a directory that can't be created or listed is an error: a file in
-    /// it that can't be read, closed or removed is logged and left for the
-    /// healer, which tries it again and then drops it.
+    /// a directory that can't be created or listed is an error. Any file
+    /// in it that can't be used is logged and skipped: a segment that
+    /// can't be read is left for the healer, which tries it again when it
+    /// is due and drops it if it stays unreadable; an open segment that
+    /// can't be closed, or a half-written one that can't be removed, stays
+    /// where it is until the next start, and is never healed.
     pub fn open(dir: impl Into<PathBuf>, mut timing: HealTiming) -> Result<Arc<Self>, HealError> {
         let dir = dir.into();
         // A chunk's `pending` mark is renewed when its `max_wait` clock
@@ -452,9 +460,13 @@ impl RelayHeal {
             let bytes = match std::fs::read(&segment) {
                 Ok(b) => b,
                 Err(e) => {
-                    // Not counted in; the healer tries it when it is due,
-                    // and drops it if it stays unreadable.
+                    // The healer tries it when it is due, and drops it if
+                    // it stays unreadable. Its size is counted in, as
+                    // either takes it out; its chunks can't be named.
                     tracing::warn!(target: "ant_gateway", error = %e, path = %segment.display(), "relay heal: cannot read a queue segment; the healer will try it again");
+                    if let Ok(m) = std::fs::metadata(&segment) {
+                        heal.queued_bytes.fetch_add(m.len(), Ordering::Relaxed);
+                    }
                     continue;
                 }
             };
@@ -475,8 +487,10 @@ impl RelayHeal {
     }
 
     /// Queue a chunk the relay just pushed. Never blocks: with the queue
-    /// full, on disk or in memory, the chunk is skipped and counted. A
-    /// chunk already waiting (a client's retry) isn't queued twice.
+    /// full, on disk or in memory, the chunk is skipped and counted, and
+    /// any verdict from an earlier push of it is dropped: it answers
+    /// `unknown`, as a chunk that wasn't checked. A chunk already waiting
+    /// (a client's retry) isn't queued twice.
     pub fn enqueue(&self, record: HealRecord) {
         let address = record.address;
         // Marked pending before the writer can see it, under the lock, so
@@ -490,6 +504,7 @@ impl RelayHeal {
             > self.timing.max_queue_bytes
             || !verdicts.set_pending(address, unix_ms())
         {
+            verdicts.clear_pending(&address);
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1693,6 +1708,14 @@ mod tests {
         heal.enqueue(record(8, ChunkKind::Cac));
         assert_eq!(heal.durability(&[8; 32]), None);
         assert_eq!(heal.status().skipped, 1);
+        // A re-sent chunk that can't be checked drops its earlier verdict.
+        heal.verdicts
+            .lock()
+            .unwrap()
+            .settle([8; 32], Durability::Durable, unix_ms());
+        heal.enqueue(record(8, ChunkKind::Cac));
+        assert_eq!(heal.durability(&[8; 32]), None);
+        assert_eq!(heal.status().skipped, 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
