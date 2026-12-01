@@ -99,7 +99,7 @@ pub trait ChainReader: Send + Sync {
     /// it with the head to tell a batch bought moments ago (still
     /// propagating to the storers) from an older one. Defaulted to
     /// "unsupported" like [`Self::batch_remaining_balance`]; the connect
-    /// route then fails (`502`) rather than guess the batch's age.
+    /// route then takes the batch as fresh, as of the head.
     async fn batch_last_updated_block(&self, _batch_id: [u8; 32]) -> Result<u64, String> {
         Err("batch_last_updated_block unsupported".to_string())
     }
@@ -2048,12 +2048,29 @@ pub async fn storage_connect(
             if meta.owner == [0u8; 20] {
                 return Ok::<_, String>((meta, 0, None));
             }
-            let (remaining, updated, head) = tokio::try_join!(
+            let (remaining, updated, head) = tokio::join!(
                 chain.reader.batch_remaining_balance(batch_id),
                 chain.reader.batch_last_updated_block(batch_id),
                 chain.reader.block_number(),
-            )?;
-            Ok((meta, remaining, Some((updated, head))))
+            );
+            // The batch's age only decides how it is registered (see
+            // `bought_at_block` below), so a failed read of it doesn't
+            // fail the connect. Without its creation block, the batch
+            // is taken as fresh, as of the head: at worst it reads
+            // `propagating` for a minute, and uploads still go ahead.
+            // Without the head, it is registered as an ordinary batch.
+            let created = match (updated, head) {
+                (Ok(updated), Ok(head)) => Some((updated, head)),
+                (Err(e), Ok(head)) => {
+                    tracing::warn!(target: "ant_gateway", error = %e, "batch connect: creation block unread; taking the batch as fresh");
+                    Some((0, head))
+                }
+                (_, Err(e)) => {
+                    tracing::warn!(target: "ant_gateway", error = %e, "batch connect: head block unread; taking the batch as settled");
+                    None
+                }
+            };
+            Ok((meta, remaining?, created))
         })
         .await;
         match read {
@@ -2124,7 +2141,8 @@ pub async fn storage_connect(
     // diluted within the window reads as fresh too. A batch the node
     // already stamps with is left alone: re-connecting it must not mark
     // a batch in use unusable. A zero creation block next to a non-zero
-    // owner is a backend that hasn't caught up: fresh, as of the head.
+    // owner is a backend that hasn't caught up: fresh, as of the head. So
+    // is a creation block that couldn't be read (see the read above).
     let bought_at_block = match created {
         Some((updated, head)) if known.is_none() => {
             if updated == 0 {

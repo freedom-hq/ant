@@ -87,6 +87,7 @@ impl ChainReader for FakeChain {
             FRESH_BATCH => Ok(FRESH_BATCH_BLOCK),
             SETTLED_BATCH => Ok(FAKE_HEAD - 14),
             UNSYNCED_BATCH => Ok(0),
+            AGELESS_BATCH => Err("batchLastUpdatedBlockNumber reverted".to_string()),
             _ => Ok(30_000_000),
         }
     }
@@ -108,6 +109,8 @@ const SETTLED_BATCH: [u8; 32] = [0x5D; 32];
 /// A batch whose owner reads but whose creation block reads `0`: the
 /// backend answering that call hasn't caught up with its block yet.
 const UNSYNCED_BATCH: [u8; 32] = [0x05; 32];
+/// A batch whose owner reads but whose creation block can't be read.
+const AGELESS_BATCH: [u8; 32] = [0xA6; 32];
 
 /// [`FakeChain`]'s `minimumInitialBalancePerChunk`.
 const FAKE_MIN_BALANCE: u128 = 150_000;
@@ -2754,6 +2757,9 @@ async fn storage_connect_registers_a_fresh_batch_as_just_bought() {
         ([0xA5u8; 32], None),
         // A creation block the backend can't report yet: fresh.
         (UNSYNCED_BATCH, Some(FAKE_HEAD)),
+        // A creation block that can't be read at all: fresh too, and
+        // the connect goes ahead.
+        (AGELESS_BATCH, Some(FAKE_HEAD)),
     ] {
         let (router, seen) =
             status_router_recording_registrations(snapshot_with_one_peer(), chain_ctx(None));
@@ -2780,6 +2786,65 @@ async fn storage_connect_registers_a_fresh_batch_as_just_bought() {
             ..Default::default()
         }],
     );
+    let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(FRESH_BATCH));
+    let (status, json) = connect(router, &body, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(FRESH_BATCH, FAKE_BATCH_DEPTH, true, None)]
+    );
+}
+
+/// A head block that can't be read doesn't fail `POST /v0/storage/connect`
+/// either: the head only serves to tell a fresh batch, so the batch is
+/// adopted and registered as an ordinary one.
+#[tokio::test]
+async fn storage_connect_without_the_head_registers_an_ordinary_batch() {
+    struct NoHead;
+    #[async_trait]
+    impl ChainReader for NoHead {
+        async fn block_number(&self) -> Result<u64, String> {
+            Err("eth_blockNumber failed".to_string())
+        }
+        async fn current_price(&self) -> Result<u128, String> {
+            FakeChain.current_price().await
+        }
+        async fn total_amount(&self) -> Result<u128, String> {
+            FakeChain.total_amount().await
+        }
+        async fn bzz_balance(&self, who: [u8; 20]) -> Result<u128, String> {
+            FakeChain.bzz_balance(who).await
+        }
+        async fn native_balance(&self, who: [u8; 20]) -> Result<u128, String> {
+            FakeChain.native_balance(who).await
+        }
+        async fn chequebook_balance(&self, cb: [u8; 20]) -> Result<u128, String> {
+            FakeChain.chequebook_balance(cb).await
+        }
+        async fn chequebook_total_paid_out(&self, cb: [u8; 20]) -> Result<u128, String> {
+            FakeChain.chequebook_total_paid_out(cb).await
+        }
+        async fn batch_meta(&self, id: [u8; 32]) -> Result<ant_gateway::BatchMetaView, String> {
+            FakeChain.batch_meta(id).await
+        }
+        async fn batch_remaining_balance(&self, id: [u8; 32]) -> Result<u128, String> {
+            FakeChain.batch_remaining_balance(id).await
+        }
+        async fn batch_last_updated_block(&self, id: [u8; 32]) -> Result<u64, String> {
+            FakeChain.batch_last_updated_block(id).await
+        }
+    }
+    let ctx = Arc::new(ChainContext {
+        reader: Arc::new(NoHead),
+        wallet_eth: [0x11; 20],
+        stamp_owner: None,
+        chequebook: ChequebookSlot::new(None),
+        chain_id: 100,
+        writer: None,
+        writes: WriteGate::default(),
+        tx_lock: WalletTxLock::default(),
+    });
+    let (router, seen) = status_router_recording_registrations(snapshot_with_one_peer(), ctx);
     let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(FRESH_BATCH));
     let (status, json) = connect(router, &body, &[]).await;
     assert_eq!(status, StatusCode::OK, "{json}");
