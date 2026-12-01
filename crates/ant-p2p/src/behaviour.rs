@@ -3070,7 +3070,7 @@ pub async fn run(mut cfg: RunConfig) -> Result<(), RunError> {
                 spawn_due_batch_probes(&state, &control, upload_rt.as_ref(), cfg.network_id);
             }
             Some(p) = stamped_rx.recv() => {
-                push_with_stamp(&state, &control, cfg.network_id, p.addr, p.wire, p.stamp, p.require_deep, p.ack_when_stored, p.ack);
+                push_with_stamp(&state, &control, cfg.network_id, p.addr, p.wire, p.stamp, p.require_deep, p.ack_when_stored, p.direct, p.ack);
             }
             Some(cmd) = recv_command(commands.as_mut()) => {
                 match cmd {
@@ -3242,7 +3242,9 @@ fn publish_settlement(state: &SwarmState) {
 
 /// Read which batches upload through a relay (`<postage dir>/relays.json`,
 /// issue #345). A broken file is logged and leaves every batch on
-/// pushsync.
+/// pushsync until it is fixed: it is never written over, and the next
+/// `SetBatchRelay` reads it again (and fails, naming the file, while it
+/// still doesn't load).
 fn load_relay_routes(state: &SwarmState, rt: &UploadRuntime) {
     match state.relays.load(&rt.postage_dir) {
         Ok(0) => {}
@@ -3250,7 +3252,7 @@ fn load_relay_routes(state: &SwarmState, rt: &UploadRuntime) {
             info!(target: "ant_p2p", batches = n, "relay upload mode: batches bound to relays");
         }
         Err(e) => {
-            warn!(target: "ant_p2p", error = %e, "relay routes not loaded; uploads are pushed directly");
+            warn!(target: "ant_p2p", error = %e, "relay routes not loaded; uploads are pushed directly until the file is fixed and a relay is set again");
         }
     }
 }
@@ -3496,6 +3498,7 @@ fn handle_control_command(
             stamp,
             require_deep,
             ack_when_stored,
+            direct,
             ack,
         } => {
             // Validate wire bytes locally before paying for a stamp,
@@ -3556,6 +3559,7 @@ fn handle_control_command(
                     stamp,
                     require_deep,
                     ack_when_stored,
+                    direct,
                     ack,
                 );
                 return;
@@ -3653,6 +3657,7 @@ fn handle_control_command(
                 stamp,
                 require_deep,
                 ack_when_stored,
+                direct,
                 ack,
             );
         }
@@ -3662,6 +3667,7 @@ fn handle_control_command(
             batch_id,
             stamp,
             ack_when_stored,
+            direct,
             ack,
         } => {
             // Re-check the wire layout locally even though the gateway
@@ -3710,6 +3716,7 @@ fn handle_control_command(
                     wire,
                     stamp,
                     ack_when_stored,
+                    direct,
                     ack,
                 );
                 return;
@@ -3796,6 +3803,7 @@ fn handle_control_command(
                 wire,
                 stamp,
                 ack_when_stored,
+                direct,
                 ack,
             );
         }
@@ -4724,31 +4732,36 @@ fn handle_control_command(
             relay,
             ack,
         } => {
-            let reply = match upload {
-                None => Err("cannot set a relay: node has no upload runtime".to_string()),
-                Some(rt) => {
-                    let known = match rt.issuers.lock() {
-                        Ok(g) => g.contains_key(&batch_id),
-                        Err(p) => p.into_inner().contains_key(&batch_id),
-                    };
-                    if known {
-                        state.relays.set(batch_id, relay.as_deref())
-                    } else {
-                        Err(format!(
-                            "batch 0x{} is not registered",
-                            hex::encode(batch_id)
-                        ))
-                    }
-                }
+            let known = upload.as_ref().map(|rt| match rt.issuers.lock() {
+                Ok(g) => g.contains_key(&batch_id),
+                Err(p) => p.into_inner().contains_key(&batch_id),
+            });
+            let refused = match known {
+                None => Some("cannot set a relay: node has no upload runtime".to_string()),
+                Some(false) => Some(format!(
+                    "batch 0x{} is not registered",
+                    hex::encode(batch_id)
+                )),
+                Some(true) => None,
             };
-            let _ = ack.send(match reply {
-                Ok(()) => {
-                    info!(target: "ant_p2p", batch = %hex::encode(batch_id), relay = ?relay, "batch relay set");
-                    ControlAck::Ok {
-                        message: relay.map_or_else(|| "pushed directly".into(), |r| format!("uploads through {r}")),
+            if let Some(message) = refused {
+                let _ = ack.send(ControlAck::Error { message });
+                return;
+            }
+            // Saving writes `relays.json`; keep that file I/O off the
+            // swarm loop.
+            let relays = state.relays.clone();
+            tokio::task::spawn_blocking(move || {
+                let reply = relays.set(batch_id, relay.as_deref());
+                let _ = ack.send(match reply {
+                    Ok(()) => {
+                        info!(target: "ant_p2p", batch = %hex::encode(batch_id), relay = ?relay, "batch relay set");
+                        ControlAck::Ok {
+                            message: relay.map_or_else(|| "pushed directly".into(), |r| format!("uploads through {r}")),
+                        }
                     }
-                }
-                Err(message) => ControlAck::Error { message },
+                    Err(message) => ControlAck::Error { message },
+                });
             });
         }
         ControlCommand::RegisterBatch {
@@ -6050,6 +6063,7 @@ struct StampJob {
     wire: Vec<u8>,
     require_deep: bool,
     ack_when_stored: bool,
+    direct: bool,
     ack: oneshot::Sender<ControlAck>,
 }
 
@@ -6060,6 +6074,7 @@ struct StampedPush {
     stamp: [u8; ant_postage::STAMP_SIZE],
     require_deep: bool,
     ack_when_stored: bool,
+    direct: bool,
     ack: oneshot::Sender<ControlAck>,
 }
 
@@ -6104,6 +6119,7 @@ async fn run_stamper(
                         stamp,
                         require_deep: job.require_deep,
                         ack_when_stored: job.ack_when_stored,
+                        direct: job.direct,
                         ack: job.ack,
                     };
                     if let Err(mpsc::error::SendError(push)) = stamped.send(push) {
@@ -6290,10 +6306,17 @@ fn finish_hunt_in_background(
 }
 
 /// The relay the stamp's batch uploads through (issue #345), if any.
+/// None for a `direct` push: a relay's own push of a chunk it took in
+/// goes to the network, or a batch bound to this node's own relay (or to
+/// one that relays back here) would go round in a loop.
 fn relay_for_stamp(
     state: &SwarmState,
     stamp: &[u8; ant_postage::STAMP_SIZE],
+    direct: bool,
 ) -> Option<Arc<ant_retrieval::relay_client::RelayClient>> {
+    if direct {
+        return None;
+    }
     let batch: [u8; 32] = stamp[..32].try_into().expect("stamp batch id");
     state.relays.client_for(&batch)
 }
@@ -6366,9 +6389,10 @@ fn push_with_stamp(
     stamp: [u8; ant_postage::STAMP_SIZE],
     require_deep: bool,
     ack_when_stored: bool,
+    direct: bool,
     ack: oneshot::Sender<ControlAck>,
 ) {
-    if let Some(relay) = relay_for_stamp(state, &stamp) {
+    if let Some(relay) = relay_for_stamp(state, &stamp, direct) {
         relay_push(state, relay, addr, wire, stamp, false, ack);
         return;
     }
@@ -6484,10 +6508,11 @@ fn push_soc_with_stamp(
     wire: Vec<u8>,
     stamp: [u8; ant_postage::STAMP_SIZE],
     ack_when_stored: bool,
+    direct: bool,
     ack: oneshot::Sender<ControlAck>,
 ) {
     const SOC_HEADER: usize = 32 + 65;
-    if let Some(relay) = relay_for_stamp(state, &stamp) {
+    if let Some(relay) = relay_for_stamp(state, &stamp, direct) {
         relay_push(state, relay, address, wire, stamp, true, ack);
         return;
     }
@@ -15103,6 +15128,7 @@ mod tests {
             [0u8; ant_postage::STAMP_SIZE],
             false,
             false,
+            false,
             ack,
         );
         let reply = rx.await.expect("acked");
@@ -15285,6 +15311,7 @@ mod tests {
             wire: vec![n],
             require_deep: false,
             ack_when_stored: false,
+            direct: false,
             ack: oneshot::channel().0,
         };
         let jobs = vec![
@@ -15457,6 +15484,7 @@ mod tests {
                 stamp: None,
                 require_deep: false,
                 ack_when_stored: false,
+                direct: false,
                 ack,
             },
         );
@@ -15474,6 +15502,37 @@ mod tests {
         // A stamp the relay's full check accepts: signed by the owner, in
         // the chunk's bucket, within the depth.
         ant_postage::verify_stamp_owner(&address, &stamp, &owner, 20, 16).unwrap();
+
+        // The same chunk and stamp as this node's own relay listener would
+        // push it (`direct`): it goes to the network, not back to the
+        // relay, so with no peers it fails at once instead of looping.
+        let (ack, rx) = oneshot::channel();
+        command(
+            &mut state,
+            ControlCommand::PushChunk {
+                wire: wire.clone(),
+                batch_id: batch,
+                stamp: Some(stamp.to_vec()),
+                require_deep: false,
+                ack_when_stored: false,
+                direct: true,
+                ack,
+            },
+        );
+        let ack = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let ControlAck::Error { message } = ack else {
+            panic!("a direct push with no peers: {ack:?}");
+        };
+        assert!(message.contains("no peers"), "{message}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), put_rx.recv())
+                .await
+                .is_err(),
+            "a direct push reached the relay"
+        );
     }
 
     /// `PostageList` reports a registration age only for batches the node

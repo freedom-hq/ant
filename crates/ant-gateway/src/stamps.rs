@@ -753,13 +753,16 @@ async fn batch_relay(handle: &GatewayHandle, id: &str, relay: Option<String>) ->
 
 /// The status for a node's `SetBatchRelay` refusal: an unknown batch is
 /// `404`, a node without an upload runtime `503`, a malformed URL `400`,
-/// anything else (writing `relays.json`) `500`.
+/// anything else (writing `relays.json`, or a bad URL inside a
+/// `relays.json` that failed to load) `500`.
 pub(crate) fn relay_error_status(message: &str) -> StatusCode {
     if message.contains("not registered") {
         StatusCode::NOT_FOUND
     } else if message.contains("no upload runtime") {
         StatusCode::SERVICE_UNAVAILABLE
-    } else if message.contains("invalid relay URL") {
+    } else if message.starts_with("invalid relay URL") {
+        // Only the URL in this request; a bad URL inside a
+        // `relays.json` that failed to load is the node's problem.
         StatusCode::BAD_REQUEST
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
