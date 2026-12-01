@@ -769,12 +769,12 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
         return reply(pb::Status::BadRequest, "address does not match chunk data");
     };
 
-    // On the relay, the admission ticket: finished with the push's
-    // outcome, or dropped (forgetting the chunk) if this worker ends
-    // first.
+    // On the relay, the admission ticket. Dropped before the push is
+    // sent, it forgets the chunk; once sent, it is finished with the
+    // push's outcome (below).
     let mut ticket: Option<RelayTicket> = None;
     let admitted = match &conn.relay {
-        Some(policy) => match relay_stamp(policy, &req, &address) {
+        Some(policy) => match relay_stamp(policy, &req, &address, &req.data) {
             Ok(Admission::Push(t)) => {
                 let pair = (t.batch(), Some(req.stamp.clone()));
                 ticket = Some(t);
@@ -792,11 +792,6 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
         Err((status, error)) => return reply(status, error),
     };
     let data_len = req.data.len();
-    let mut record = move |pushed: bool| {
-        if let Some(t) = ticket.take() {
-            t.finish(data_len, pushed);
-        }
-    };
 
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
     let soc_address = matches!(kind, Rebuilt::Soc).then_some(address);
@@ -809,23 +804,37 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
     // reason: a timeout here lets a client retry a chunk whose first
     // push is still running). The wait ends with the stream, which
     // aborts this worker.
-    let Ok(ack) = ack_rx.await else {
-        record(false);
+    //
+    // The node pushes (and the relay pays) whether or not this worker
+    // lives to see the ack, so on the relay the ack is awaited and the
+    // ticket finished in a task of its own: a client that closes the
+    // stream mid-push must not make the relay forget the chunk and push
+    // a replay of it again.
+    let ack = match ticket {
+        Some(t) => tokio::spawn(async move {
+            let ack = ack_rx.await.ok();
+            t.finish(
+                data_len,
+                matches!(ack, Some(ControlAck::ChunkUploaded { .. })),
+            );
+            ack
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => ack_rx.await.ok(),
+    };
+    let Some(ack) = ack else {
         return reply(pb::Status::Error, "chunk push failed");
     };
     match ack {
-        ControlAck::ChunkUploaded { .. } => {
-            record(true);
-            reply(pb::Status::Ok, "")
-        }
+        ControlAck::ChunkUploaded { .. } => reply(pb::Status::Ok, ""),
         ControlAck::Error { message } => {
-            record(false);
             debug!(target: "ant_gateway", %message, "chunk stream: push failed");
             let (status, error) = push_error_reply(&message);
             reply(status, error)
         }
         other => {
-            record(false);
             debug!(target: "ant_gateway", ?other, "chunk stream: unexpected push ack");
             reply(pb::Status::Error, "chunk push failed")
         }
@@ -841,6 +850,7 @@ fn relay_stamp(
     policy: &Arc<RelayPolicy>,
     req: &pb::PutRequest,
     address: &[u8; 32],
+    data: &[u8],
 ) -> Result<Admission, (pb::Status, &'static str)> {
     let Ok(stamp) = <[u8; STAMP_SIZE]>::try_from(&req.stamp[..]) else {
         let why = if req.stamp.is_empty() {
@@ -850,11 +860,14 @@ fn relay_stamp(
         };
         return Err((pb::Status::BadRequest, why));
     };
-    match policy.admit(address, &stamp) {
+    match policy.admit(address, &stamp, data) {
         Ok(admission) => Ok(admission),
-        Err(r @ (RelayReject::RateLimited | RelayReject::InFlight | RelayReject::Busy)) => {
-            Err((pb::Status::Busy, r.reply()))
-        }
+        Err(
+            r @ (RelayReject::RateLimited
+            | RelayReject::InFlight
+            | RelayReject::RecentlyFailed
+            | RelayReject::Busy),
+        ) => Err((pb::Status::Busy, r.reply())),
         Err(r @ RelayReject::QuotaUsed) => Err((pb::Status::Unavailable, r.reply())),
         Err(r) => Err((pb::Status::BadRequest, r.reply())),
     }
@@ -1362,6 +1375,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(Seen::PushChunk { batch_id, stamp });
+                if wire[8..].starts_with(b"slow push") {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
                 let span: [u8; 8] = wire[..8].try_into().unwrap();
                 let addr = ant_crypto::bmt_hash_with_span(&span, &wire[8..]).unwrap();
                 let _ = ack.send(ControlAck::ChunkUploaded {
@@ -2774,6 +2790,42 @@ mod tests {
         assert_eq!(a["chunksRepeated"], 10);
         assert_eq!(a["chunksToday"], 1);
         assert_eq!(usage["remembered"], 1);
+    }
+
+    /// A client that closes the stream while its push is in flight
+    /// doesn't make the relay forget the chunk: the node pushes (and the
+    /// relay pays) regardless, so a replay of it must not be pushed
+    /// again.
+    #[tokio::test]
+    async fn closing_the_stream_mid_push_doesnt_reopen_a_replay() {
+        let (base, node, private, _) = serve_relay().await;
+        let (addr, wire) = cac(b"slow push, then hang up");
+        let req = put(&addr, &wire, &owner_stamp(BATCH_A, &addr), &[]);
+        let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
+        send(&mut ws, &req).await;
+        while node.seen().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(ws);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (mut other, _) = connect(&base, "", &[], true).await.unwrap();
+        send(&mut other, &req).await;
+        let p = put_reply(&mut other).await;
+        assert_eq!(
+            (p.status, p.error.as_str()),
+            (
+                Status::Busy as i32,
+                "this chunk and stamp are already being pushed, retry later"
+            )
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        send(&mut other, &req).await;
+        assert_eq!(put_reply(&mut other).await.status, Status::Ok as i32);
+        assert_eq!(node.seen().len(), 1);
+        let (_, usage) = get_json(&private, "/v0/relay").await;
+        assert_eq!(usage["batches"][0]["chunksToday"], 1);
+        assert_eq!(usage["batches"][0]["chunksPushed"], 1);
     }
 
     /// R1-M2: no WebSocket `Origin` check on the relay, where every chunk
