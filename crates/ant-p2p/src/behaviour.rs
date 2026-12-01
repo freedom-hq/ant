@@ -8830,6 +8830,46 @@ const SOURCE_PROBE_SAMPLE: usize = 24;
 /// means.
 const VERIFY_DEEP_PROBES: usize = 4;
 
+/// Leaf tallies behind [`verify_propagation_deep`]'s verdict, from the
+/// sampled leaves' [`DeepPresence`].
+#[derive(Debug, PartialEq, Eq)]
+struct LeafCounts {
+    /// Leaves no neighbourhood probe returned — the gateway-reachability
+    /// signal. Non-zero means at least one leaf only landed shallow, is
+    /// gone, or couldn't be confirmed either way.
+    neighbourhood_missing: usize,
+    /// Leaves genuinely unreachable from any route; a subset of
+    /// `neighbourhood_missing`.
+    missing: usize,
+    /// Probe misses whose routed confirmation was starved by our own
+    /// accounting (`DeepPresence::unconfirmed`): no route was asked enough
+    /// to say either way. Not proven lost, but not proven present either,
+    /// so they don't count as retrievable — `retrievable` is the app's
+    /// "Stored safely" verdict, and no route returned these leaves (R5-F1
+    /// on PR #355). Kept apart from `missing` so a caller can tell
+    /// "couldn't check" from "gone".
+    unconfirmed: usize,
+    /// Leaves that exist but only via the uploader's privileged routed
+    /// link, not their own closest peers — present (the route returned
+    /// them) yet not durably placed.
+    shallow: usize,
+    /// Sampled leaves some route returned (or no probe missed).
+    retrievable: usize,
+}
+
+fn leaf_counts(sampled_leaves: usize, presence: &DeepPresence) -> LeafCounts {
+    let neighbourhood_missing = presence.probe_missing.len();
+    let missing = presence.confirmed_missing.len();
+    let unconfirmed = presence.unconfirmed.len();
+    LeafCounts {
+        neighbourhood_missing,
+        missing,
+        unconfirmed,
+        shallow: neighbourhood_missing.saturating_sub(missing + unconfirmed),
+        retrievable: sampled_leaves.saturating_sub(missing + unconfirmed),
+    }
+}
+
 /// Deep propagation check: resolve the manifest at `reference` to its
 /// data root, enumerate the file's chunk tree (fetching every interior
 /// node network-only, which proves the skeleton is retrievable), then
@@ -8900,6 +8940,7 @@ async fn verify_propagation_deep(
             "retrievable_chunks": 0,
             "sampled_leaves": 0,
             "shallow_leaves": 0,
+            "unconfirmed_leaves": 0,
             "sources": 0,
             "error": msg,
         })
@@ -9023,20 +9064,13 @@ async fn verify_propagation_deep(
     if cancelled() {
         return cancelled_body();
     }
-    // Leaves no neighbourhood probe returned — the gateway-reachability
-    // signal. A non-empty set means at least one leaf only landed shallow
-    // (or is gone), so a third party routing closest-first can't get it.
-    let neighbourhood_missing = presence.probe_missing.len();
-    // Leaves genuinely unreachable from any route (the hard "not
-    // retrievable" basis); a subset of `neighbourhood_missing`. A probe
-    // miss whose route was starved by our own accounting
-    // (`presence.unconfirmed`) isn't proven unreachable, so it counts
-    // below as shallow: a neighbourhood miss, not a lost leaf.
-    let missing = presence.confirmed_missing;
-    // Leaves that exist but only via the uploader's privileged routed
-    // link, not their own closest peers — present yet not durably placed.
-    let shallow_leaves = neighbourhood_missing.saturating_sub(missing.len());
-    let leaves_retrievable = sampled_leaves - missing.len();
+    let LeafCounts {
+        neighbourhood_missing,
+        missing,
+        unconfirmed,
+        shallow: shallow_leaves,
+        retrievable: leaves_retrievable,
+    } = leaf_counts(sampled_leaves, &presence);
 
     // Informational replication floor: how many of a chunk's own closest
     // peers hold it directly (route diversity), separate from whether it's
@@ -9120,8 +9154,9 @@ async fn verify_propagation_deep(
     // Intermediates are retrievable by construction (enumeration fetched
     // them). `retrievable` means "exists somewhere" — every checked leaf
     // came back on at least one route, possibly the uploader's privileged
-    // link.
-    let retrievable = total_chunks > 0 && missing.is_empty();
+    // link. A leaf no route returned (confirmed missing *or* unconfirmed)
+    // withholds it.
+    let retrievable = total_chunks > 0 && missing == 0 && unconfirmed == 0;
     // `fully_replicated` is the stronger, third-party verdict the UI shows
     // as the confident "Verified": every checked leaf is reachable from
     // its *own* closest peers (the gateway vantage, not the uploader's
@@ -9142,6 +9177,7 @@ async fn verify_propagation_deep(
         "retrievable_chunks": retrievable_chunks,
         "sampled_leaves": sampled_leaves,
         "shallow_leaves": shallow_leaves,
+        "unconfirmed_leaves": unconfirmed,
         "sources": min_sources,
     })
 }
@@ -16919,5 +16955,44 @@ mod tests {
                 assert_eq!(presence.unconfirmed, Vec::<[u8; 32]>::new());
             }
         }
+    }
+
+    /// Verify's "Stored safely" verdict (`retrievable`) must not pass a
+    /// leaf no route returned: a probe miss whose routed confirmation was
+    /// starved (`unconfirmed`, as produced by the test above) is neither
+    /// retrievable nor shallow — it is its own count (R5-F1 on PR #355).
+    #[test]
+    fn an_unconfirmed_leaf_is_not_counted_retrievable() {
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let presence = DeepPresence {
+            probe_missing: vec![a, b, c],
+            confirmed_missing: vec![b],
+            unchecked: Vec::new(),
+            unconfirmed: vec![c],
+        };
+        assert_eq!(
+            leaf_counts(10, &presence),
+            LeafCounts {
+                neighbourhood_missing: 3,
+                missing: 1,
+                unconfirmed: 1,
+                shallow: 1,
+                retrievable: 8,
+            }
+        );
+        // The finding's exact input: one probe miss, route starved.
+        let starved_only = DeepPresence {
+            probe_missing: vec![a],
+            confirmed_missing: Vec::new(),
+            unchecked: Vec::new(),
+            unconfirmed: vec![a],
+        };
+        let counts = leaf_counts(1, &starved_only);
+        assert_eq!((counts.missing, counts.unconfirmed), (0, 1));
+        assert_eq!(counts.shallow, 0, "no route returned it, so not shallow");
+        assert_eq!(
+            counts.retrievable, 0,
+            "no route returned it, so not retrievable"
+        );
     }
 }

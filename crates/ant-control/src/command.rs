@@ -605,9 +605,12 @@ pub enum ControlCommand {
     /// The ack is a [`ControlAck::Ok`] whose `message` is a JSON
     /// document `{reference, retrievable, total_chunks, leaf_chunks,
     /// intermediate_chunks, checked_chunks, retrievable_chunks,
-    /// sampled_leaves, sources, error?}`. `retrievable` is true iff the
-    /// data root and every interior node were fetched and every checked
-    /// leaf returned from at least one peer; `sources` is the minimum
+    /// sampled_leaves, shallow_leaves, unconfirmed_leaves, sources,
+    /// error?}`. `retrievable` is true iff the data root and every interior
+    /// node were fetched and every checked leaf returned from at least one
+    /// peer — a leaf whose routed read-back was starved by our own
+    /// accounting (`unconfirmed_leaves`) never returned, so it withholds
+    /// `retrievable` without being counted gone; `sources` is the minimum
     /// distinct-route count observed across the probed subset (a
     /// replication floor). `samples == 0` means a full check; `probes == 0`
     /// falls back to a sensible default.
