@@ -333,10 +333,11 @@ pub enum ControlCommand {
         ack_when_stored: bool,
         /// Push from this node even if the stamp's batch is bound to a
         /// relay (relay upload mode, issue #345). Set by the relay
-        /// listener's `/chunks/stream` for the chunks it takes in: relaying
-        /// those again would send a batch bound to this node's own relay
-        /// (or to a relay that relays back here) round in a loop until the
-        /// reply timeouts fire. `false` for every other caller.
+        /// listener's `/chunks/stream` for the chunks it takes in, and by
+        /// the relay heal when it pushes them again (#347): relaying those
+        /// would send a batch bound to this node's own relay (or to a
+        /// relay that relays back here) round in a loop until the reply
+        /// timeouts fire. `false` for every other caller.
         direct: bool,
         ack: oneshot::Sender<ControlAck>,
     },

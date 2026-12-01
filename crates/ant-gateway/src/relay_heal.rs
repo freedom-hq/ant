@@ -1239,7 +1239,10 @@ fn parse_missing(message: &str) -> Option<Verified> {
 }
 
 /// Push `records` again with their own stamps, deep for CACs. A failed
-/// push is only logged: the next read-back finds the chunk missing.
+/// push is only logged: the next read-back finds the chunk missing. The
+/// pushes are `direct`, like the relay's first push of each chunk: a
+/// relay never hands its own pushes to a relay, which for a batch bound to
+/// this node's own relay would loop back into it.
 async fn repush(commands: &mpsc::Sender<ControlCommand>, records: &[HealRecord]) {
     use futures::StreamExt;
     let pushes: Vec<_> = records
@@ -1253,6 +1256,7 @@ async fn repush(commands: &mpsc::Sender<ControlCommand>, records: &[HealRecord])
                     stamp: Some(r.stamp.to_vec()),
                     require_deep: true,
                     ack_when_stored: false,
+                    direct: true,
                     ack,
                 },
                 ChunkKind::Soc => ControlCommand::PushSoc {
@@ -1261,6 +1265,7 @@ async fn repush(commands: &mpsc::Sender<ControlCommand>, records: &[HealRecord])
                     batch_id: r.batch(),
                     stamp: Some(r.stamp.to_vec()),
                     ack_when_stored: false,
+                    direct: true,
                     ack,
                 },
             };
@@ -1608,9 +1613,11 @@ mod tests {
                         wire,
                         stamp,
                         require_deep,
+                        direct,
                         ack,
                         ..
                     } => {
+                        assert!(direct, "a heal push is never relayed");
                         // Test records' data is the address byte repeated.
                         let address = [wire[8]; 32];
                         n.pushes.lock().unwrap().push((
@@ -1628,9 +1635,11 @@ mod tests {
                         address,
                         wire,
                         stamp,
+                        direct,
                         ack,
                         ..
                     } => {
+                        assert!(direct, "a heal push is never relayed");
                         n.pushes.lock().unwrap().push((
                             ChunkKind::Soc,
                             address,
