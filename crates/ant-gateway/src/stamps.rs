@@ -730,18 +730,7 @@ async fn batch_relay(handle: &GatewayHandle, id: &str, relay: Option<String>) ->
             "batchID": hex::encode(batch_id),
             "relay": relay,
         })),
-        Ok(Ok(ControlAck::Error { message })) => {
-            let status = if message.contains("not registered") {
-                StatusCode::NOT_FOUND
-            } else if message.contains("no upload runtime") {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else if message.contains("invalid relay URL") {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            json_error(status, message)
-        }
+        Ok(Ok(ControlAck::Error { message })) => json_error(relay_error_status(&message), message),
         Ok(Ok(other)) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("unexpected node ack for a batch relay: {other:?}"),
@@ -749,6 +738,21 @@ async fn batch_relay(handle: &GatewayHandle, id: &str, relay: Option<String>) ->
         Ok(Err(_)) | Err(_) => {
             json_error(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer")
         }
+    }
+}
+
+/// The status for a node's `SetBatchRelay` refusal: an unknown batch is
+/// `404`, a node without an upload runtime `503`, a malformed URL `400`,
+/// anything else (writing `relays.json`) `500`.
+pub(crate) fn relay_error_status(message: &str) -> StatusCode {
+    if message.contains("not registered") {
+        StatusCode::NOT_FOUND
+    } else if message.contains("no upload runtime") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if message.contains("invalid relay URL") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 

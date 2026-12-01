@@ -2511,10 +2511,11 @@ async fn connect(
 /// `POST /v0/storage/connect` (freedom-browser#1404's `swarm_addBatch`):
 /// a batch someone else paid for is adopted only if this node's wallet owns
 /// it and it has balance left; it is registered with its on-chain depth and
-/// bound to the relay given. Web pages are refused.
-#[tokio::test]
+/// bound to the relay given. Web pages are refused. (Paused clock: the
+/// missing batch is re-read for the fresh-buy grace before its `404`.)
+#[tokio::test(start_paused = true)]
 async fn storage_connect_adopts_only_this_nodes_live_batches() {
-    let refused: [(String, StatusCode); 5] = [
+    let refused: [(String, StatusCode); 7] = [
         (
             format!(r#"{{"batchId":"{}"}}"#, hex::encode(FOREIGN_BATCH)),
             StatusCode::FORBIDDEN,
@@ -2529,6 +2530,22 @@ async fn storage_connect_adopts_only_this_nodes_live_batches() {
         ),
         (r#"{"batchId":"zz"}"#.to_string(), StatusCode::BAD_REQUEST),
         (r#"{"id":"00"}"#.to_string(), StatusCode::BAD_REQUEST),
+        // A bad relay is refused before the batch is registered: it would
+        // otherwise upload by pushing directly.
+        (
+            format!(
+                r#"{{"batchId":"{}","relay":"https://relay.example/chunks/stream"}}"#,
+                hex::encode([0xA5u8; 32])
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!(
+                r#"{{"batchId":"{}","relay":"wss://relay.example/other"}}"#,
+                hex::encode([0xA5u8; 32])
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
     ];
     for (body, want) in refused {
         let (router, seen) =
@@ -2570,4 +2587,81 @@ async fn storage_connect_adopts_only_this_nodes_live_batches() {
         *seen.lock().unwrap(),
         vec![(ours, FAKE_BATCH_DEPTH, true, None)]
     );
+}
+
+/// A batch bought for this node moments ago may read as zero-owner on a
+/// lagging RPC backend: `POST /v0/storage/connect` re-reads it instead of
+/// answering a final-looking `404`.
+#[tokio::test(start_paused = true)]
+async fn storage_connect_waits_for_a_lagging_backend_to_see_a_fresh_batch() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    /// Reads the batch as missing for its first `unseen` reads.
+    struct Lagging {
+        unseen: u32,
+        reads: AtomicU32,
+    }
+    #[async_trait]
+    impl ChainReader for Lagging {
+        async fn block_number(&self) -> Result<u64, String> {
+            FakeChain.block_number().await
+        }
+        async fn current_price(&self) -> Result<u128, String> {
+            FakeChain.current_price().await
+        }
+        async fn total_amount(&self) -> Result<u128, String> {
+            FakeChain.total_amount().await
+        }
+        async fn bzz_balance(&self, who: [u8; 20]) -> Result<u128, String> {
+            FakeChain.bzz_balance(who).await
+        }
+        async fn native_balance(&self, who: [u8; 20]) -> Result<u128, String> {
+            FakeChain.native_balance(who).await
+        }
+        async fn chequebook_balance(&self, cb: [u8; 20]) -> Result<u128, String> {
+            FakeChain.chequebook_balance(cb).await
+        }
+        async fn chequebook_total_paid_out(&self, cb: [u8; 20]) -> Result<u128, String> {
+            FakeChain.chequebook_total_paid_out(cb).await
+        }
+        async fn batch_meta(&self, id: [u8; 32]) -> Result<ant_gateway::BatchMetaView, String> {
+            let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            FakeChain
+                .batch_meta(if n < self.unseen { MISSING_BATCH } else { id })
+                .await
+        }
+        async fn batch_remaining_balance(&self, id: [u8; 32]) -> Result<u128, String> {
+            FakeChain.batch_remaining_balance(id).await
+        }
+    }
+    let ours = [0xA5u8; 32];
+    let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(ours));
+    for (unseen, want, registered) in [
+        // Seen on the third re-read: adopted.
+        (3, StatusCode::OK, true),
+        // Never seen within the grace: `404`, nothing registered.
+        (4, StatusCode::NOT_FOUND, false),
+    ] {
+        let reader = Arc::new(Lagging {
+            unseen,
+            reads: AtomicU32::new(0),
+        });
+        let ctx = Arc::new(ChainContext {
+            reader: reader.clone(),
+            wallet_eth: [0x11; 20],
+            chequebook: ChequebookSlot::new(None),
+            chain_id: 100,
+            writer: None,
+            writes: WriteGate::default(),
+            tx_lock: WalletTxLock::default(),
+        });
+        let (router, seen) = status_router_recording_registrations(snapshot_with_one_peer(), ctx);
+        let (status, json) = connect(router, &body, &[]).await;
+        assert_eq!(status, want, "unseen {unseen}: {json}");
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 4, "unseen {unseen}");
+        assert_eq!(
+            !seen.lock().unwrap().is_empty(),
+            registered,
+            "unseen {unseen}"
+        );
+    }
 }

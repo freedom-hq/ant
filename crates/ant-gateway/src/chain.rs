@@ -37,6 +37,14 @@ const POSTAGE_BUCKET_DEPTH: u8 = 16;
 /// endpoint surfaces as `504` rather than hanging the HTTP handler.
 const CHAIN_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many times `POST /v0/storage/connect` re-reads a batch whose owner
+/// reads as zero, [`CONNECT_UNSEEN_DELAY`] apart, before answering `404`.
+/// A batch bought for this node moments ago may not have reached the RPC
+/// backend that answers yet (the same lag `/stamps`' fresh-batch grace
+/// covers); three Gnosis blocks is plenty for a lagging backend.
+const CONNECT_UNSEEN_REREADS: u32 = 3;
+const CONNECT_UNSEEN_DELAY: Duration = Duration::from_secs(5);
+
 /// Read-only Gnosis views the chain-backed endpoints need. All amounts
 /// are PLUR/wei lower-128 bits (enough for any sane balance) returned as
 /// `u128`; the handlers stringify them into bee's bigint-as-string JSON.
@@ -1942,6 +1950,12 @@ pub struct ConnectBody {
 /// its on-chain depth and bucket depth, so the node stamps with it, and,
 /// with `relay`, bound to that relay (relay upload mode, #345). Refuses web
 /// pages, like the spending routes.
+///
+/// A malformed `relay` is refused (`400`) before anything is read or
+/// registered. A batch whose owner reads as zero is re-read for up to
+/// [`CONNECT_UNSEEN_REREADS`] × [`CONNECT_UNSEEN_DELAY`] before the route
+/// answers `404`: the provider usually calls this seconds after its buy
+/// landed, and the RPC backend that answers may not have that block yet.
 pub async fn storage_connect(
     State(handle): State<GatewayHandle>,
     body: Result<Json<ConnectBody>, axum::extract::rejection::JsonRejection>,
@@ -1958,36 +1972,62 @@ pub async fn storage_connect(
     else {
         return json_error(StatusCode::BAD_REQUEST, "invalid batchId");
     };
+    // Check the relay before touching the chain or the node: a batch
+    // registered without the relay it was meant for would upload by
+    // pushing directly, which a token-less node can't pay for.
+    if let Some(Err(e)) = body
+        .relay
+        .as_deref()
+        .map(ant_retrieval::relay_client::validate_relay_url)
+    {
+        return json_error(StatusCode::BAD_REQUEST, e.to_string());
+    }
     let Some(chain) = handle.chain() else {
         if handle.chain_state().is_none() {
             return crate::error::chain_initializing();
         }
         return json_error(StatusCode::NOT_IMPLEMENTED, "no chain RPC configured");
     };
-    let read = tokio::time::timeout(CHAIN_RPC_TIMEOUT, async {
-        let meta = chain.reader.batch_meta(batch_id).await?;
-        let remaining = if meta.owner == [0u8; 20] {
-            0
-        } else {
-            chain.reader.batch_remaining_balance(batch_id).await?
-        };
-        Ok::<_, String>((meta, remaining))
-    })
-    .await;
-    let (meta, remaining) = match read {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            tracing::warn!(target: "ant_gateway", error = %e, "batch connect: chain read failed");
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "could not read the batch from the chain",
-            );
+    let mut rereads = 0;
+    let (meta, remaining) = loop {
+        let read = tokio::time::timeout(CHAIN_RPC_TIMEOUT, async {
+            let meta = chain.reader.batch_meta(batch_id).await?;
+            let remaining = if meta.owner == [0u8; 20] {
+                0
+            } else {
+                chain.reader.batch_remaining_balance(batch_id).await?
+            };
+            Ok::<_, String>((meta, remaining))
+        })
+        .await;
+        match read {
+            Ok(Ok((meta, _))) if meta.owner == [0u8; 20] => {
+                if rereads == CONNECT_UNSEEN_REREADS {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "batch not found on chain (still unseen after {}s; if it was \
+                             bought moments ago, retry once the chain node has its block)",
+                            (CONNECT_UNSEEN_DELAY * CONNECT_UNSEEN_REREADS).as_secs()
+                        ),
+                    );
+                }
+                rereads += 1;
+                tokio::time::sleep(CONNECT_UNSEEN_DELAY).await;
+            }
+            Ok(Ok(r)) => break r,
+            Ok(Err(e)) => {
+                tracing::warn!(target: "ant_gateway", error = %e, "batch connect: chain read failed");
+                return json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "could not read the batch from the chain",
+                );
+            }
+            Err(_) => {
+                return json_error(StatusCode::GATEWAY_TIMEOUT, "reading the batch timed out");
+            }
         }
-        Err(_) => return json_error(StatusCode::GATEWAY_TIMEOUT, "reading the batch timed out"),
     };
-    if meta.owner == [0u8; 20] {
-        return json_error(StatusCode::NOT_FOUND, "batch not found");
-    }
     if meta.owner != chain.wallet_eth {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -2026,15 +2066,29 @@ pub async fn storage_connect(
                 "node loop is no longer accepting commands",
             );
         }
+        // The batch is registered by now; every failure says so, so the
+        // caller retries the relay (`PUT /v0/storage/{batch}/relay` or this
+        // route again) rather than assuming nothing happened.
         match tokio::time::timeout(CHAIN_RPC_TIMEOUT, ack_rx).await {
             Ok(Ok(ControlAck::Ok { .. })) => {}
             Ok(Ok(ControlAck::Error { message })) => {
                 return json_error(
-                    StatusCode::BAD_REQUEST,
+                    crate::stamps::relay_error_status(&message),
                     format!("batch registered, but its relay was not set: {message}"),
                 );
             }
-            _ => return json_error(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer"),
+            Ok(Ok(other)) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("batch registered, but setting its relay got {other:?}"),
+                );
+            }
+            Ok(Err(_)) | Err(_) => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "batch registered, but the node did not answer setting its relay",
+                );
+            }
         }
     }
     Json(serde_json::json!({
