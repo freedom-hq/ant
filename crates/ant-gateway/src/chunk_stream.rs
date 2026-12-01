@@ -71,9 +71,17 @@
 //! full API stays private. It speaks `bee-chunk-stream-v1` only, takes no
 //! connection batch, and refuses Gets. Every Put must carry a pre-signed
 //! stamp that [`crate::relay::RelayPolicy`] admits: a batch on the
-//! operator's allowlist, bee's full `Stamp.Valid` check against the listed
-//! owner, depth and bucket depth, then the batch's rate (`BUSY`) and daily
-//! quota (`UNAVAILABLE`). Pushes are counted per batch for `GET /v0/relay`.
+//! operator's allowlist, a stamp timestamp within the relay's window,
+//! bee's full `Stamp.Valid` check against the listed owner, depth and
+//! bucket depth, then the batch's rate (`BUSY`) and daily quota
+//! (`UNAVAILABLE`). A repeat of a chunk and stamp the relay already
+//! pushed is answered `OK` without another push (`BUSY` while the first
+//! push is in flight, and for [`crate::relay::FAILED_HOLD`] after it
+//! failed, then it is pushed again), so a replay costs the relay nothing.
+//! Another body under an address and stamp already admitted (an older or
+//! newer update of the same SOC) is `BAD_REQUEST`: re-sign it with a
+//! fresh stamp and send it again. Pushes are counted per batch for
+//! `GET /v0/relay`.
 //!
 //! # Legacy upload-only framing
 //!
@@ -129,7 +137,7 @@ use tracing::debug;
 
 use crate::error::{json_error, params_error, parse_hex_param, ParamKind, Reason};
 use crate::handle::GatewayHandle;
-use crate::relay::{RelayPolicy, RelayReject};
+use crate::relay::{Admission, RelayPolicy, RelayReject, RelayTicket};
 use crate::retrieval::{
     batch_use, bee_push_command, fetch_raw_chunk, parse_cache_header, presigned_stamp_covers,
     BatchUse, RawChunk, CHUNK_PUSH_TIMEOUT, CHUNK_REQUEST_TIMEOUT,
@@ -765,19 +773,29 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
         return reply(pb::Status::BadRequest, "address does not match chunk data");
     };
 
+    // On the relay, the admission ticket. Dropped before the push is
+    // sent, it forgets the chunk; once sent, it is finished with the
+    // push's outcome (below).
+    let mut ticket: Option<RelayTicket> = None;
     let admitted = match &conn.relay {
-        Some(policy) => relay_stamp(policy, &req, &address),
+        Some(policy) => match relay_stamp(policy, &req, &address, &req.data) {
+            Ok(Admission::Push(t)) => {
+                let pair = (t.batch(), Some(req.stamp.clone()));
+                ticket = Some(t);
+                Ok(pair)
+            }
+            // Pushed and stored a moment ago: a retry, or a replay the
+            // relay mustn't pay for again.
+            Ok(Admission::AlreadyPushed) => return reply(pb::Status::Ok, ""),
+            Err(e) => Err(e),
+        },
         None => stamp_for(conn, &req, &address).await,
     };
     let (batch_id, stamp) = match admitted {
         Ok(pair) => pair,
         Err((status, error)) => return reply(status, error),
     };
-    let record = |pushed: bool| {
-        if let Some(policy) = &conn.relay {
-            policy.record(&batch_id, req.data.len(), pushed);
-        }
-    };
+    let data_len = req.data.len();
 
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
     let soc_address = matches!(kind, Rebuilt::Soc).then_some(address);
@@ -800,23 +818,37 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
     // reason: a timeout here lets a client retry a chunk whose first
     // push is still running). The wait ends with the stream, which
     // aborts this worker.
-    let Ok(ack) = ack_rx.await else {
-        record(false);
+    //
+    // The node pushes (and the relay pays) whether or not this worker
+    // lives to see the ack, so on the relay the ack is awaited and the
+    // ticket finished in a task of its own: a client that closes the
+    // stream mid-push must not make the relay forget the chunk and push
+    // a replay of it again.
+    let ack = match ticket {
+        Some(t) => tokio::spawn(async move {
+            let ack = ack_rx.await.ok();
+            t.finish(
+                data_len,
+                matches!(ack, Some(ControlAck::ChunkUploaded { .. })),
+            );
+            ack
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => ack_rx.await.ok(),
+    };
+    let Some(ack) = ack else {
         return reply(pb::Status::Error, "chunk push failed");
     };
     match ack {
-        ControlAck::ChunkUploaded { .. } => {
-            record(true);
-            reply(pb::Status::Ok, "")
-        }
+        ControlAck::ChunkUploaded { .. } => reply(pb::Status::Ok, ""),
         ControlAck::Error { message } => {
-            record(false);
             debug!(target: "ant_gateway", %message, "chunk stream: push failed");
             let (status, error) = push_error_reply(&message);
             reply(status, error)
         }
         other => {
-            record(false);
             debug!(target: "ant_gateway", ?other, "chunk stream: unexpected push ack");
             reply(pb::Status::Error, "chunk push failed")
         }
@@ -824,10 +856,19 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
 }
 
 /// The relay's stamp rule: a pre-signed stamp is required, and the relay
-/// policy admits it (listed batch, bee's full stamp check, rate and
-/// quota). A refusal over the rate is `BUSY` (retry shortly), over the
-/// daily quota `UNAVAILABLE`.
-fn relay_stamp(policy: &RelayPolicy, req: &pb::PutRequest, address: &[u8; 32]) -> StampChoice {
+/// policy admits it (listed batch, a fresh stamp, bee's full stamp
+/// check, not a repeat, rate and quota). A refusal over the rate, of a
+/// repeat still in flight, of a repeat whose push failed within
+/// [`crate::relay::FAILED_HOLD`] or with the replay memory full is `BUSY`
+/// (retry shortly), over the daily quota `UNAVAILABLE`; a stamp already
+/// used for other data at the address (another SOC body) is
+/// `BAD_REQUEST` (re-sign the chunk and send it again).
+fn relay_stamp(
+    policy: &Arc<RelayPolicy>,
+    req: &pb::PutRequest,
+    address: &[u8; 32],
+    data: &[u8],
+) -> Result<Admission, (pb::Status, &'static str)> {
     let Ok(stamp) = <[u8; STAMP_SIZE]>::try_from(&req.stamp[..]) else {
         let why = if req.stamp.is_empty() {
             "the relay takes pre-signed stamps only"
@@ -836,9 +877,14 @@ fn relay_stamp(policy: &RelayPolicy, req: &pb::PutRequest, address: &[u8; 32]) -
         };
         return Err((pb::Status::BadRequest, why));
     };
-    match policy.admit(address, &stamp) {
-        Ok(batch) => Ok((batch, Some(stamp.to_vec()))),
-        Err(r @ RelayReject::RateLimited) => Err((pb::Status::Busy, r.reply())),
+    match policy.admit(address, &stamp, data) {
+        Ok(admission) => Ok(admission),
+        Err(
+            r @ (RelayReject::RateLimited
+            | RelayReject::InFlight
+            | RelayReject::RecentlyFailed
+            | RelayReject::Busy),
+        ) => Err((pb::Status::Busy, r.reply())),
         Err(r @ RelayReject::QuotaUsed) => Err((pb::Status::Unavailable, r.reply())),
         Err(r) => Err((pb::Status::BadRequest, r.reply())),
     }
@@ -1248,6 +1294,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(Seen::PushChunk { batch_id, stamp });
+                if wire[8..].starts_with(b"slow push") {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
                 let span: [u8; 8] = wire[..8].try_into().unwrap();
                 let addr = ant_crypto::bmt_hash_with_span(&span, &wire[8..]).unwrap();
                 let _ = ack.send(ControlAck::ChunkUploaded {
@@ -2417,12 +2466,28 @@ mod tests {
     // ----------------------------------------------------------- relay mode
 
     /// A stamp by [`SECRET`] for `batch` that passes bee's full check at
-    /// bucket depth 16: the chunk's own bucket, index 0 within it.
+    /// bucket depth 16: the chunk's own bucket, index 0 within it,
+    /// stamped when the test binary started (fresh for the relay, and
+    /// the same stamp each time it is asked for).
     fn owner_stamp(batch: [u8; 32], address: &[u8; 32]) -> Vec<u8> {
+        owner_stamp_at(batch, address, *STARTED_NS)
+    }
+
+    static STARTED_NS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap()
+    });
+
+    fn owner_stamp_at(batch: [u8; 32], address: &[u8; 32], ts: u64) -> Vec<u8> {
         let bucket = ant_postage::collision_bucket_from_addr(16, address);
         let mut index = [0u8; 8];
         index[..4].copy_from_slice(&bucket.to_be_bytes());
-        let ts = 1u64.to_be_bytes();
+        let ts = ts.to_be_bytes();
         let digest = ant_postage::postage_sign_digest(address, &batch, &index, &ts);
         let sig = ant_crypto::sign_handshake_data(&SECRET, &digest).unwrap();
         [&batch[..], &index[..], &ts[..], &sig[..]].concat()
@@ -2602,6 +2667,143 @@ mod tests {
         assert_eq!(get_json(&relay, "/v0/relay").await.0, 404);
         assert_eq!(get_json(&relay, "/stamps").await.0, 404);
         assert_eq!(get_json(&relay, "/health").await.0, 200);
+    }
+
+    /// R1-F1: the same owner-signed chunk and stamp replayed over and
+    /// over (by anyone who saw them on the network) is pushed, and paid
+    /// for, once. A stamp outside the relay's window is refused.
+    #[tokio::test]
+    async fn a_replayed_chunk_is_pushed_once_on_the_relay() {
+        let (base, node, private, _) = serve_relay().await;
+        let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
+        let (addr, wire) = cac(b"replayed");
+        let req = put(&addr, &wire, &owner_stamp(BATCH_A, &addr), &[]);
+        for _ in 0..10 {
+            send(&mut ws, &req).await;
+            let p = put_reply(&mut ws).await;
+            assert_eq!((p.status, p.error.as_str()), (Status::Ok as i32, ""));
+        }
+        // A second connection, as a replaying third party would use.
+        let (mut other, _) = connect(&base, "", &[], true).await.unwrap();
+        send(&mut other, &req).await;
+        assert_eq!(put_reply(&mut other).await.status, Status::Ok as i32);
+        assert_eq!(
+            node.seen(),
+            vec![Seen::PushChunk {
+                batch_id: BATCH_A,
+                stamp: Some(owner_stamp(BATCH_A, &addr)),
+            }]
+        );
+
+        let (a2, w2) = cac(b"stamped long ago");
+        send(
+            &mut ws,
+            &put(&a2, &w2, &owner_stamp_at(BATCH_A, &a2, 1), &[]),
+        )
+        .await;
+        let p = put_reply(&mut ws).await;
+        assert_eq!(
+            (p.status, p.error.as_str()),
+            (
+                Status::BadRequest as i32,
+                "stamp timestamp is too old or in the future, re-sign the chunk"
+            )
+        );
+        assert_eq!(node.seen().len(), 1);
+
+        let (_, usage) = get_json(&private, "/v0/relay").await;
+        let a = &usage["batches"][0];
+        assert_eq!(a["chunksPushed"], 1);
+        assert_eq!(a["chunksRepeated"], 10);
+        assert_eq!(a["chunksToday"], 1);
+        assert_eq!(usage["remembered"], 1);
+    }
+
+    /// A stamp signs only the address, and a single-owner chunk's
+    /// address doesn't fix its body: an older body replayed under the
+    /// stamp the owner just used is refused, not pushed and paid for
+    /// again.
+    #[tokio::test]
+    async fn another_soc_body_under_a_used_stamp_is_not_pushed_again() {
+        let (base, node, private, _) = serve_relay().await;
+        let id = [7u8; 32];
+        let (addr, newer) = soc(id, b"update B");
+        let (old_addr, older) = soc(id, b"update A");
+        assert_eq!(addr, old_addr);
+        let stamp = owner_stamp(BATCH_A, &addr);
+        let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
+        send(&mut ws, &put(&addr, &newer, &stamp, &[])).await;
+        assert_eq!(put_reply(&mut ws).await.status, Status::Ok as i32);
+
+        let (mut other, _) = connect(&base, "", &[], true).await.unwrap();
+        for _ in 0..3 {
+            send(&mut other, &put(&addr, &older, &stamp, &[])).await;
+            let p = put_reply(&mut other).await;
+            assert_eq!(
+                (p.status, p.error.as_str()),
+                (
+                    Status::BadRequest as i32,
+                    "this stamp was already used for other data at this address, re-sign the chunk"
+                )
+            );
+        }
+        // The owner's own body is still a plain repeat.
+        send(&mut other, &put(&addr, &newer, &stamp, &[])).await;
+        assert_eq!(put_reply(&mut other).await.status, Status::Ok as i32);
+        assert_eq!(node.seen().len(), 1);
+        let (_, usage) = get_json(&private, "/v0/relay").await;
+        let a = &usage["batches"][0];
+        assert_eq!(a["chunksPushed"], 1);
+        assert_eq!(a["chunksToday"], 1);
+        assert_eq!(a["chunksRefused"], 3);
+        assert_eq!(a["chunksRepeated"], 1);
+    }
+
+    /// A client that closes the stream while its push is in flight
+    /// doesn't make the relay forget the chunk: the node pushes (and the
+    /// relay pays) regardless, so a replay of it must not be pushed
+    /// again.
+    #[tokio::test]
+    async fn closing_the_stream_mid_push_doesnt_reopen_a_replay() {
+        let (base, node, private, _) = serve_relay().await;
+        let (addr, wire) = cac(b"slow push, then hang up");
+        let req = put(&addr, &wire, &owner_stamp(BATCH_A, &addr), &[]);
+        let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
+        send(&mut ws, &req).await;
+        while node.seen().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(ws);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (mut other, _) = connect(&base, "", &[], true).await.unwrap();
+        send(&mut other, &req).await;
+        let p = put_reply(&mut other).await;
+        assert_eq!(
+            (p.status, p.error.as_str()),
+            (
+                Status::Busy as i32,
+                "this chunk and stamp are already being pushed, retry later"
+            )
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        send(&mut other, &req).await;
+        assert_eq!(put_reply(&mut other).await.status, Status::Ok as i32);
+        assert_eq!(node.seen().len(), 1);
+        let (_, usage) = get_json(&private, "/v0/relay").await;
+        assert_eq!(usage["batches"][0]["chunksToday"], 1);
+        assert_eq!(usage["batches"][0]["chunksPushed"], 1);
+    }
+
+    /// R1-M2: no WebSocket `Origin` check on the relay, where every chunk
+    /// carries its own stamp; the private API keeps it.
+    #[tokio::test]
+    async fn the_relay_takes_any_origin_the_private_api_does_not() {
+        let (base, ..) = serve_relay().await;
+        let origin = [("origin", "https://some-dapp.example")];
+        assert!(connect(&base, "", &origin, true).await.is_ok());
+        let (private, ..) = serve(HashMap::new()).await;
+        assert_eq!(handshake_status(&private, "", &origin).await, 403);
     }
 
     #[tokio::test]
