@@ -167,6 +167,12 @@ pub fn build(handle: GatewayHandle) -> Router {
         // query-only, they'd otherwise be CORS-simple and reachable
         // from any page without a preflight.
         .route("/v0/storage/quote", get(chain::storage_quote))
+        // Ant extension: adopt a batch someone else paid for this node
+        // (freedom-browser#1404), optionally bound to a relay (#345).
+        .route(
+            "/v0/storage/connect",
+            post(chain::storage_connect).route_layer(spend_guard.clone()),
+        )
         // Ant extension: upload a batch through a relay instead of pushing
         // (relay upload mode, issue #345). It redirects the node's uploads,
         // so like the spending routes it refuses web pages.

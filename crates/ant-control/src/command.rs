@@ -416,8 +416,11 @@ pub enum ControlCommand {
         bucket_depth: u8,
         immutable: bool,
         /// The block of the `createBatch` receipt, when the caller has
-        /// just bought this batch; `None` for a batch registered by id,
-        /// rediscovered, or re-registered after a dilute.
+        /// just bought this batch, or the creation block of a batch
+        /// someone else bought for this node moments ago (the gateway's
+        /// `POST /v0/storage/connect`, within bee's confirmation window);
+        /// `None` for a batch registered by id, rediscovered, or
+        /// re-registered after a dilute.
         ///
         /// A just-bought batch isn't usable yet: storers accept its
         /// stamps only once their postage listeners have synced its

@@ -577,6 +577,13 @@ fn chain_router(
                 let _ = ack.send(ControlAck::Ok {
                     message: "registered (chain test fixture)".into(),
                 });
+                continue;
+            }
+            // `POST /v0/storage/connect` binds a relay after registering.
+            if let ControlCommand::SetBatchRelay { ack, .. } = cmd {
+                let _ = ack.send(ControlAck::Ok {
+                    message: "relay set (chain test fixture)".into(),
+                });
             }
         }
     });

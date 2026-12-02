@@ -23,7 +23,9 @@
 //! the bought batch shows up here at once. It reads `usable: false`
 //! (with `exists: true` and a positive `batchTTL`) for bee's
 //! confirmation window, about 70 s, until the storers have synced its
-//! creation block; see `BATCH_PROPAGATION` in `ant-p2p`.
+//! creation block; see `BATCH_PROPAGATION` in `ant-p2p`. So does a batch
+//! someone else bought for the node moments before `POST
+//! /v0/storage/connect` adopted it.
 
 use std::time::Duration;
 
@@ -188,7 +190,9 @@ impl StampEntry {
 /// Returns `Err(response)` already shaped as an HTTP error when the
 /// node loop is gone or replies unexpectedly.
 #[allow(clippy::result_large_err)]
-async fn fetch_postage_list(handle: &GatewayHandle) -> Result<Vec<PostageStatusView>, Response> {
+pub(crate) async fn fetch_postage_list(
+    handle: &GatewayHandle,
+) -> Result<Vec<PostageStatusView>, Response> {
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
     if handle
         .commands
@@ -273,13 +277,19 @@ fn within_fresh_grace(registered_secs_ago: Option<u64>) -> bool {
     registered_secs_ago.is_some_and(|age| age < FRESH_BATCH_GRACE.as_secs())
 }
 
-/// The node's own view of `batch_id` when this node bought it itself
-/// (the buy's block is known) within [`FRESH_BATCH_GRACE`]; `None`
-/// otherwise. A write route that reads such a batch's owner as zero is
-/// most likely talking to an RPC backend that hasn't seen the buy's
-/// block yet, and can trust this view (the node wallet owns every batch
-/// it buys; its depth follows each dilute) instead. A failed postage-list
-/// request is the error response, not `None`.
+/// The node's own view of `batch_id` when this node bought it itself,
+/// or connected it moments after someone else bought it for the node
+/// (`POST /v0/storage/connect`), so its creation block is known, within
+/// [`FRESH_BATCH_GRACE`]; `None` otherwise. A write route that reads
+/// such a batch's owner as zero is most likely talking to an RPC backend
+/// that hasn't seen the batch's block yet, and can trust this view
+/// instead (its depth follows each dilute). The view doesn't say who
+/// owns the batch: the node wallet owns every batch it buys, but
+/// connect adopts batches the node's stamp key owns, which is a
+/// different address under antd's legacy `--postage-owner-key` — a
+/// caller that needs the wallet to own it (an owner-only resize) must
+/// only trust this when the stamp key is the wallet. A failed
+/// postage-list request is the error response, not `None`.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn just_bought_batch(
     handle: &GatewayHandle,
@@ -730,20 +740,7 @@ async fn batch_relay(handle: &GatewayHandle, id: &str, relay: Option<String>) ->
             "batchID": hex::encode(batch_id),
             "relay": relay,
         })),
-        Ok(Ok(ControlAck::Error { message })) => {
-            let status = if message.contains("not registered") {
-                StatusCode::NOT_FOUND
-            } else if message.contains("no upload runtime") {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else if message.starts_with("invalid relay URL") {
-                // Only the URL in this request; a bad URL inside a
-                // `relays.json` that failed to load is the node's problem.
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            json_error(status, message)
-        }
+        Ok(Ok(ControlAck::Error { message })) => json_error(relay_error_status(&message), message),
         Ok(Ok(other)) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("unexpected node ack for a batch relay: {other:?}"),
@@ -751,6 +748,24 @@ async fn batch_relay(handle: &GatewayHandle, id: &str, relay: Option<String>) ->
         Ok(Err(_)) | Err(_) => {
             json_error(StatusCode::SERVICE_UNAVAILABLE, "the node did not answer")
         }
+    }
+}
+
+/// The status for a node's `SetBatchRelay` refusal: an unknown batch is
+/// `404`, a node without an upload runtime `503`, a malformed URL `400`,
+/// anything else (writing `relays.json`, or a bad URL inside a
+/// `relays.json` that failed to load) `500`.
+pub(crate) fn relay_error_status(message: &str) -> StatusCode {
+    if message.contains("not registered") {
+        StatusCode::NOT_FOUND
+    } else if message.contains("no upload runtime") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if message.starts_with("invalid relay URL") {
+        // Only the URL in this request; a bad URL inside a
+        // `relays.json` that failed to load is the node's problem.
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 

@@ -113,6 +113,16 @@ impl ChainReader for AntChainReader {
             .map_err(|e| e.to_string())
     }
 
+    async fn batch_last_updated_block(&self, batch_id: [u8; 32]) -> Result<u64, String> {
+        ant_chain::fetch_postage_batch_last_updated_block(
+            &self.client,
+            &self.postage_contract,
+            &batch_id,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     async fn batch_meta(&self, batch_id: [u8; 32]) -> Result<crate::BatchMetaView, String> {
         let meta =
             ant_chain::fetch_postage_batch_meta(&self.client, &self.postage_contract, &batch_id)
@@ -547,6 +557,10 @@ fn parse_addr(s: &str) -> Result<[u8; 20]> {
 ///
 /// `deposit_target` is the chequebook deposit the embedder keeps (see
 /// `/v0/storage/quote`), or `None` when it doesn't manage one.
+///
+/// `stamp_owner` is [`ChainContext::stamp_owner`]: the address stamps
+/// are signed as when it isn't `wallet_eth` (`antd`'s legacy
+/// `--postage-owner-key`), `None` otherwise.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build(
@@ -554,16 +568,18 @@ pub fn build(
     read_fallback_rpc_url: Option<String>,
     postage_contract: String,
     wallet_eth: [u8; 20],
+    stamp_owner: Option<[u8; 20]>,
     chequebook: Option<[u8; 20]>,
     chain_id: u64,
     wallet_secret: Option<[u8; 32]>,
     deposit_target: Option<u128>,
 ) -> Option<Arc<ChainContext>> {
-    build_with_transport(
+    build_inner(
         rpc_url,
         read_fallback_rpc_url,
         postage_contract,
         wallet_eth,
+        stamp_owner,
         chequebook,
         chain_id,
         wallet_secret,
@@ -593,6 +609,35 @@ pub fn build_with_transport(
     read_fallback_rpc_url: Option<String>,
     postage_contract: String,
     wallet_eth: [u8; 20],
+    chequebook: impl Into<ChequebookSlot>,
+    chain_id: u64,
+    wallet_secret: Option<[u8; 32]>,
+    deposit_target: Option<u128>,
+    transport: Option<ant_chain::SharedChainTransport>,
+    tx_lock: crate::WalletTxLock,
+) -> Option<Arc<ChainContext>> {
+    build_inner(
+        rpc_url,
+        read_fallback_rpc_url,
+        postage_contract,
+        wallet_eth,
+        None,
+        chequebook,
+        chain_id,
+        wallet_secret,
+        deposit_target,
+        transport,
+        tx_lock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inner(
+    rpc_url: Option<String>,
+    read_fallback_rpc_url: Option<String>,
+    postage_contract: String,
+    wallet_eth: [u8; 20],
+    stamp_owner: Option<[u8; 20]>,
     chequebook: impl Into<ChequebookSlot>,
     chain_id: u64,
     wallet_secret: Option<[u8; 32]>,
@@ -645,6 +690,7 @@ pub fn build_with_transport(
     Some(Arc::new(ChainContext {
         reader: Arc::new(reader),
         wallet_eth,
+        stamp_owner: stamp_owner.filter(|o| *o != wallet_eth),
         chequebook,
         chain_id,
         writer,
@@ -669,6 +715,7 @@ mod tests {
             "0xpostage".into(),
             [0; 20],
             None,
+            None,
             100,
             Some(SECRET),
             None,
@@ -680,6 +727,7 @@ mod tests {
             Some(String::new()),
             "0xpostage".into(),
             [0; 20],
+            None,
             None,
             100,
             Some(SECRET),
@@ -696,6 +744,7 @@ mod tests {
             Some(FALLBACK.into()),
             "0x45a1502382541Cd610CC9068e88727426b696293".into(),
             [0xAB; 20],
+            None,
             None,
             100,
             Some(SECRET),
@@ -715,12 +764,36 @@ mod tests {
             "0x45a1502382541Cd610CC9068e88727426b696293".into(),
             [0xAB; 20],
             None,
+            None,
             100,
             Some(SECRET),
             None,
         )
         .expect("context built");
         assert!(ctx.writer.is_some());
+    }
+
+    /// `--postage-owner-key`'s address becomes the stamp owner; the
+    /// wallet's own address (or none) leaves it at the wallet.
+    #[test]
+    fn stamp_owner_defaults_to_the_wallet() {
+        let ctx = |owner| {
+            build(
+                Some(RPC.into()),
+                None,
+                "0x45a1502382541Cd610CC9068e88727426b696293".into(),
+                [0xAB; 20],
+                owner,
+                None,
+                100,
+                Some(SECRET),
+                None,
+            )
+            .expect("context built")
+        };
+        assert_eq!(ctx(None).stamp_owner(), [0xAB; 20]);
+        assert_eq!(ctx(Some([0xAB; 20])).stamp_owner, None);
+        assert_eq!(ctx(Some([0xCD; 20])).stamp_owner(), [0xCD; 20]);
     }
 
     #[test]
@@ -730,6 +803,7 @@ mod tests {
             None,
             "0x45a1502382541Cd610CC9068e88727426b696293".into(),
             [0xAB; 20],
+            None,
             None,
             100,
             None,

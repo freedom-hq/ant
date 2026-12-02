@@ -791,6 +791,20 @@ pub async fn fetch_postage_batch_owner(
     Ok(owner)
 }
 
+/// `PostageStamp.batchLastUpdatedBlockNumber(bytes32)` — the block the
+/// batch was created in, moved forward only by a dilute
+/// (`increaseDepth`); a top-up leaves it alone. A batch not on chain
+/// reads `0`. One `eth_call`.
+#[cfg(feature = "chain-rpc")]
+pub async fn fetch_postage_batch_last_updated_block(
+    client: &ChainClient,
+    postage_contract: &str,
+    batch_id: &[u8; 32],
+) -> Result<u64, RpcError> {
+    let sel = encode_word32_call("81e508b9", batch_id);
+    abi_word_tail_u256_as_u64(&client.eth_call(postage_contract, &sel).await?)
+}
+
 #[cfg(feature = "chain-rpc")]
 fn encode_word32_call(selector4: &str, word32: &[u8; 32]) -> String {
     format!("0x{selector4}{}", hex::encode(word32))
