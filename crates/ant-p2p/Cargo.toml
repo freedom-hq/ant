@@ -53,6 +53,10 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 # `test-util` enables `#[tokio::test(start_paused = true)]` so the probe
 # late-delivery tests resolve their timeouts in virtual time.
 tokio = { workspace = true, features = ["test-util"] }
+# A fake relay for the relay-upload-mode test (issue #345); the version
+# ant-retrieval's relay client uses.
+tokio-tungstenite = "0.29.0"
+prost.workspace = true
 
 [features]
 default = ["chain-rpc", "dnsaddr"]

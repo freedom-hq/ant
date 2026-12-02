@@ -598,6 +598,7 @@ async fn push_attempt(
             stamp: None,
             require_deep: require_deep_receipts(),
             ack_when_stored: false,
+            direct: false,
             ack: ack_tx,
         })
         .await
@@ -757,6 +758,10 @@ fn is_fatal_push_error(message: &str) -> bool {
         "wire size out of range",
         "failed to BMT-hash",
         "uploads not configured",
+        // Relay upload mode (issue #345): the batch's relay won't take
+        // the chunk (unlisted batch, bad stamp, quota). An unreachable
+        // relay stays transient and is retried.
+        "relay refused",
     ];
     let m = message.to_ascii_lowercase();
     FATAL_MARKERS.iter().any(|marker| m.contains(marker))

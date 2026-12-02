@@ -331,6 +331,13 @@ pub enum ControlCommand {
         /// `false` (every other caller) answers when the push is done.
         /// Ignored with `require_deep`, whose answer is the deep receipt.
         ack_when_stored: bool,
+        /// Push from this node even if the stamp's batch is bound to a
+        /// relay (relay upload mode, issue #345). Set by the relay
+        /// listener's `/chunks/stream` for the chunks it takes in: relaying
+        /// those again would send a batch bound to this node's own relay
+        /// (or to a relay that relays back here) round in a loop until the
+        /// reply timeouts fire. `false` for every other caller.
+        direct: bool,
         ack: oneshot::Sender<ControlAck>,
     },
     /// Gateway `POST /soc/{owner}/{id}`: stamp the SOC at `address` and
@@ -352,6 +359,8 @@ pub enum ControlCommand {
         /// receipt, shallow or deep, and finish the hunt for a deep
         /// storer in the background (a live segment's replica SOCs).
         ack_when_stored: bool,
+        /// See [`ControlCommand::PushChunk`]: never relayed again.
+        direct: bool,
         ack: oneshot::Sender<ControlAck>,
     },
     /// Gateway `POST /envelope/{address}`: issue (and persist) a postage
@@ -417,6 +426,17 @@ pub enum ControlCommand {
         /// propagation lag rather than a phantom batch, for bee's
         /// confirmation window.
         bought_at_block: Option<u64>,
+        ack: oneshot::Sender<ControlAck>,
+    },
+    /// Upload a registered batch's chunks through a relay (relay upload
+    /// mode, issue #345), or push them directly again with `relay: None`.
+    /// The binding is saved next to the batch's issuer file
+    /// (`<postage dir>/relays.json`). Acks `Ok`, or `Error` for an unknown
+    /// batch, a node without an upload runtime, or an invalid relay URL
+    /// (`wss://…/chunks/stream`; `ws://` only on loopback).
+    SetBatchRelay {
+        batch_id: [u8; 32],
+        relay: Option<String>,
         ack: oneshot::Sender<ControlAck>,
     },
     /// Install (or replace) the outbound SWAP settlement subsystem on

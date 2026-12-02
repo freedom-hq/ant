@@ -46,11 +46,13 @@ pub mod push_load;
 pub mod push_skip_cache;
 pub mod pushsync;
 pub mod pushsync_settlement;
+pub mod relay_client;
 
 pub mod accounting;
 pub mod act;
 pub mod cache;
 pub mod cache_control;
+pub mod chunk_stream_pb;
 pub mod counters;
 pub mod disk_cache;
 pub mod enc_split;

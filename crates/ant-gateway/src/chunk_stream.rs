@@ -799,7 +799,17 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
 
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
     let soc_address = matches!(kind, Rebuilt::Soc).then_some(address);
-    let cmd = bee_push_command(soc_address, req.data.clone(), batch_id, stamp, ack_tx);
+    // A relay pushes what it accepts itself: relaying it on would loop a
+    // batch bound to this node's own relay back into it.
+    let direct = conn.relay.is_some();
+    let cmd = bee_push_command(
+        soc_address,
+        req.data.clone(),
+        batch_id,
+        stamp,
+        direct,
+        ack_tx,
+    );
     if conn.handle.commands.send(cmd).await.is_err() {
         return reply(pb::Status::Error, "chunk write error");
     }
@@ -1078,6 +1088,7 @@ async fn handle_upload_stream(
             stamp,
             // Bee-parity accept-shallow (see POST /chunks).
             require_deep: false,
+            direct: false,
             ack_when_stored: false,
             ack: ack_tx,
         };
@@ -1130,110 +1141,7 @@ async fn handle_upload_stream(
 /// hand like ant-p2p's wire messages instead of generated from the
 /// `.proto`.
 pub mod pb {
-    /// A client's download (`Get`) or upload (`Put`).
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Request {
-        #[prost(oneof = "request::Body", tags = "1, 2")]
-        pub body: Option<request::Body>,
-    }
-
-    pub mod request {
-        #[derive(Clone, PartialEq, prost::Oneof)]
-        pub enum Body {
-            #[prost(message, tag = "1")]
-            Get(super::GetRequest),
-            #[prost(message, tag = "2")]
-            Put(super::PutRequest),
-        }
-    }
-
-    /// Whether a retrieved chunk is cached (`CACHE_DEFAULT`: the
-    /// connection's `Swarm-Cache` / `?cache=`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
-    #[repr(i32)]
-    pub enum CacheOption {
-        Default = 0,
-        Disable = 1,
-        Enable = 2,
-    }
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct GetRequest {
-        /// 32-byte chunk address (CAC or SOC).
-        #[prost(bytes = "vec", tag = "1")]
-        pub address: Vec<u8>,
-        #[prost(enumeration = "CacheOption", tag = "2")]
-        pub cache: i32,
-    }
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct PutRequest {
-        /// 32-byte address the data must rebuild to.
-        #[prost(bytes = "vec", tag = "1")]
-        pub address: Vec<u8>,
-        /// CAC: `span ‖ payload`; SOC: `id ‖ sig ‖ span ‖ payload`.
-        #[prost(bytes = "vec", tag = "2")]
-        pub data: Vec<u8>,
-        /// Pre-signed 113-byte postage stamp; wins over `batch_id`.
-        #[prost(bytes = "vec", tag = "3")]
-        pub stamp: Vec<u8>,
-        /// 32-byte batch for the node to stamp with.
-        #[prost(bytes = "vec", tag = "4")]
-        pub batch_id: Vec<u8>,
-    }
-
-    /// The node's reply, with the request's body type.
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct Response {
-        #[prost(oneof = "response::Body", tags = "1, 2")]
-        pub body: Option<response::Body>,
-    }
-
-    pub mod response {
-        #[derive(Clone, PartialEq, prost::Oneof)]
-        pub enum Body {
-            #[prost(message, tag = "1")]
-            Get(super::GetResponse),
-            #[prost(message, tag = "2")]
-            Put(super::PutResponse),
-        }
-    }
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct GetResponse {
-        #[prost(bytes = "vec", tag = "1")]
-        pub address: Vec<u8>,
-        #[prost(enumeration = "Status", tag = "2")]
-        pub status: i32,
-        #[prost(bytes = "vec", tag = "3")]
-        pub data: Vec<u8>,
-        #[prost(string, tag = "4")]
-        pub error: String,
-    }
-
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct PutResponse {
-        #[prost(bytes = "vec", tag = "1")]
-        pub address: Vec<u8>,
-        #[prost(enumeration = "Status", tag = "2")]
-        pub status: i32,
-        #[prost(string, tag = "3")]
-        pub error: String,
-    }
-
-    /// Outcome of a request (bee's `STATUS_*`; `Unspecified` is never
-    /// sent).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
-    #[repr(i32)]
-    pub enum Status {
-        Unspecified = 0,
-        Ok = 1,
-        NotFound = 2,
-        Error = 3,
-        BadRequest = 4,
-        Busy = 5,
-        Unavailable = 6,
-    }
+    pub use ant_retrieval::chunk_stream_pb::*;
 
     pub(crate) fn get_response(
         address: Vec<u8>,
@@ -1315,6 +1223,8 @@ mod tests {
     struct Node {
         chunks: HashMap<[u8; 32], Vec<u8>>,
         seen: StdMutex<Vec<Seen>>,
+        /// Each push's `direct` flag, in order.
+        directs: StdMutex<Vec<bool>>,
         /// Answer `PostageList` with a failure instead.
         postage_down: AtomicBool,
     }
@@ -1376,8 +1286,10 @@ mod tests {
                 stamp,
                 ack,
                 wire,
+                direct,
                 ..
             } => {
+                node.directs.lock().unwrap().push(direct);
                 node.seen
                     .lock()
                     .unwrap()
@@ -1396,8 +1308,10 @@ mod tests {
                 batch_id,
                 stamp,
                 ack,
+                direct,
                 ..
             } => {
+                node.directs.lock().unwrap().push(direct);
                 node.seen.lock().unwrap().push(Seen::PushSoc {
                     address,
                     batch_id,
@@ -1427,6 +1341,7 @@ mod tests {
         let node = Arc::new(Node {
             chunks,
             seen: StdMutex::new(Vec::new()),
+            directs: StdMutex::new(Vec::new()),
             postage_down: AtomicBool::new(false),
         });
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCommand>(64);
@@ -1867,6 +1782,8 @@ mod tests {
                 },
             ]
         );
+        // The private listener's pushes may be relayed.
+        assert_eq!(*node.directs.lock().unwrap(), vec![false, false]);
     }
 
     #[tokio::test]
@@ -2724,6 +2641,9 @@ mod tests {
                 stamp: Some(owner_stamp(BATCH_A, &addr)),
             }]
         );
+        // The relay pushes it itself: never relayed on (a batch bound to
+        // this node's own relay would loop).
+        assert_eq!(*node.directs.lock().unwrap(), vec![true]);
 
         // The operator's view, on the private API.
         let (status, usage) = get_json(&private, "/v0/relay").await;
