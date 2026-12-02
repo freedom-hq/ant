@@ -387,6 +387,7 @@ async fn serve_gateway(log: Arc<Mutex<NodeLog>>) -> String {
         on_batch_bought: None,
         on_chequebook_refused: None,
         cache: None,
+        relay: None,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

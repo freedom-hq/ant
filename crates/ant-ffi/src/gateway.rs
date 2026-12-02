@@ -443,6 +443,7 @@ pub unsafe extern "C" fn ant_start_gateway(
                 disk: handle.disk_cache.clone(),
                 memory: handle.memory_cache.clone(),
             }),
+            relay: None,
         };
 
         // `/health.walletScan` reads `pending` from the first request on:

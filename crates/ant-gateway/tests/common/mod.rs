@@ -252,6 +252,7 @@ pub fn status_only_router(snapshot: StatusSnapshot) -> Router {
         on_batch_bought: None,
         on_chequebook_refused: None,
         cache: None,
+        relay: None,
     };
     build_router(handle)
 }
@@ -282,6 +283,7 @@ pub fn cache_router(cache: Option<ant_retrieval::ChunkCaches>, cors: CorsConfig)
         on_batch_bought: None,
         on_chequebook_refused: None,
         cache,
+        relay: None,
     };
     build_router(handle)
 }
@@ -325,6 +327,7 @@ pub fn swap_switch_router(snapshot: StatusSnapshot, cors: CorsConfig) -> Router 
         on_batch_bought: None,
         on_chequebook_refused: None,
         cache: None,
+        relay: None,
     };
     build_router(handle)
 }
@@ -596,6 +599,7 @@ fn chain_router(
         on_batch_bought,
         on_chequebook_refused,
         cache: None,
+        relay: None,
     };
     build_router(handle)
 }
@@ -626,6 +630,7 @@ pub fn status_router_with_cors(snapshot: StatusSnapshot, cors: CorsConfig) -> Ro
         on_batch_bought: None,
         on_chequebook_refused: None,
         cache: None,
+        relay: None,
     };
     build_router(handle)
 }
@@ -697,6 +702,7 @@ fn handle_with_node_and_policy(
         on_batch_bought: None,
         on_chequebook_refused: None,
         cache: None,
+        relay: None,
     };
     build_router(handle)
 }
@@ -1436,6 +1442,7 @@ where
         on_batch_bought: None,
         on_chequebook_refused: None,
         cache: None,
+        relay: None,
     };
     build_router(handle)
 }

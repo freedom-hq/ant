@@ -25,8 +25,8 @@ use crate::fallback::not_implemented;
 use crate::handle::GatewayHandle;
 use crate::retrieval::GATEWAY_MAX_UPLOAD_BYTES;
 use crate::{
-    act, cache, chain, chunk_stream, pins, retrieval, settlements, stamps, status, stewardship,
-    subscribe, tags,
+    act, cache, chain, chunk_stream, pins, relay, retrieval, settlements, stamps, status,
+    stewardship, subscribe, tags,
 };
 
 const SERVER_HEADER: &str = concat!("ant-gateway/", env!("CARGO_PKG_VERSION"));
@@ -56,6 +56,10 @@ pub fn build(handle: GatewayHandle) -> Router {
         // (ant-ffi's `ant_cache_*`; bee has no equivalent). The writes
         // only answer loopback, non-browser callers.
         .route("/v0/cache", get(cache::status))
+        // Ant extension: relay mode's allowlist state and per-batch usage
+        // (issue #346). On the private API only; `404` when relay mode is
+        // off.
+        .route("/v0/relay", get(relay::status_route))
         .route(
             "/v0/cache/clear",
             post(cache::clear).route_layer(local_host.clone()),
@@ -313,6 +317,24 @@ pub fn build(handle: GatewayHandle) -> Router {
         ))
         // Outermost so every answer carries it, the host/CORS refusals
         // included (issue #297).
+        .layer(middleware::from_fn(nosniff))
+        .with_state(handle)
+}
+
+/// The relay listener's router (issue #346): `/chunks/stream` for
+/// relayed uploads and `/health`, nothing else. The node's wallet,
+/// chequebook, stamp and pin routes stay on the private API and are never
+/// reachable on the public relay address. There's no `Host` check and no
+/// WebSocket `Origin` check: no route here acts on ambient authority,
+/// every chunk carries its own owner-signed stamp, so a web page that
+/// signs its own stamps may use the relay from any origin, like any other
+/// client.
+pub fn build_relay(handle: GatewayHandle) -> Router {
+    Router::new()
+        .route("/health", get(status::health))
+        .route("/chunks/stream", get(chunk_stream::relay_chunk_stream))
+        .fallback(relay::not_on_relay)
+        .layer(middleware::from_fn(request_span))
         .layer(middleware::from_fn(nosniff))
         .with_state(handle)
 }

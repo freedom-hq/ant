@@ -149,6 +149,11 @@ pub struct GatewayHandle {
     /// clear, resize). `None`: those routes answer `501` (an embedder
     /// that doesn't hand its caches over).
     pub cache: Option<ant_retrieval::ChunkCaches>,
+    /// Relay mode (issue #346): the allowlist and counters behind the
+    /// relay listener's `/chunks/stream` and the private `GET
+    /// /v0/relay`. `None` (every embedder but an operator's `antd`): no
+    /// relay listener, and `/v0/relay` answers `404`.
+    pub relay: Option<std::sync::Arc<crate::relay::RelayPolicy>>,
 }
 
 /// The chain-derived slice of gateway wiring, resolved by `antd`'s
