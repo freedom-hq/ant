@@ -2861,13 +2861,18 @@ async fn storage_connect_without_the_head_registers_an_ordinary_batch() {
 #[tokio::test(start_paused = true)]
 async fn storage_connect_survives_a_stalled_age_read() {
     struct Stalls {
-        head: bool,
+        /// `Some(true)`: the head read stalls; `Some(false)`: the
+        /// creation-block read does; `None`: neither, both answer in 50ms.
+        head: Option<bool>,
+        /// How long the owner read takes.
+        meta_delay: std::time::Duration,
     }
     #[async_trait]
     impl ChainReader for Stalls {
         async fn block_number(&self) -> Result<u64, String> {
-            if self.head {
-                std::future::pending::<()>().await;
+            match self.head {
+                Some(true) => std::future::pending::<()>().await,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
             }
             FakeChain.block_number().await
         }
@@ -2890,23 +2895,47 @@ async fn storage_connect_survives_a_stalled_age_read() {
             FakeChain.chequebook_total_paid_out(cb).await
         }
         async fn batch_meta(&self, id: [u8; 32]) -> Result<ant_gateway::BatchMetaView, String> {
+            tokio::time::sleep(self.meta_delay).await;
             FakeChain.batch_meta(id).await
         }
         async fn batch_remaining_balance(&self, id: [u8; 32]) -> Result<u128, String> {
             FakeChain.batch_remaining_balance(id).await
         }
         async fn batch_last_updated_block(&self, id: [u8; 32]) -> Result<u64, String> {
-            if !self.head {
-                std::future::pending::<()>().await;
+            match self.head {
+                Some(false) => std::future::pending::<()>().await,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
             }
             FakeChain.batch_last_updated_block(id).await
         }
     }
     // A stalled head: registered as an ordinary batch. A stalled
-    // creation block: taken as fresh, as of the head.
-    for (head, propagating) in [(true, None), (false, Some(FAKE_HEAD))] {
+    // creation block: taken as fresh, as of the head. Also after an owner
+    // read slow enough (8s) that their own 5s would outrun the attempt's
+    // 10s: they are cut short of it instead.
+    let slow = std::time::Duration::from_secs(8);
+    for (head, meta_delay, batch, propagating) in [
+        (Some(true), std::time::Duration::ZERO, SETTLED_BATCH, None),
+        (
+            Some(false),
+            std::time::Duration::ZERO,
+            SETTLED_BATCH,
+            Some(FAKE_HEAD),
+        ),
+        (Some(true), slow, SETTLED_BATCH, None),
+        (Some(false), slow, SETTLED_BATCH, Some(FAKE_HEAD)),
+        // A slow (6s) owner read doesn't eat the age reads' budget: a
+        // fresh batch whose age reads answer promptly is still registered
+        // as of its creation block.
+        (
+            None,
+            std::time::Duration::from_secs(6),
+            FRESH_BATCH,
+            Some(FRESH_BATCH_BLOCK),
+        ),
+    ] {
         let ctx = Arc::new(ChainContext {
-            reader: Arc::new(Stalls { head }),
+            reader: Arc::new(Stalls { head, meta_delay }),
             wallet_eth: [0x11; 20],
             stamp_owner: None,
             chequebook: ChequebookSlot::new(None),
@@ -2916,15 +2945,19 @@ async fn storage_connect_survives_a_stalled_age_read() {
             tx_lock: WalletTxLock::default(),
         });
         let (router, seen) = status_router_recording_registrations(snapshot_with_one_peer(), ctx);
-        let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(SETTLED_BATCH));
+        let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(batch));
         let started = tokio::time::Instant::now();
         let (status, json) = connect(router, &body, &[]).await;
-        assert_eq!(status, StatusCode::OK, "stalled head {head}: {json}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let case = format!("stalled head {head:?}, owner read {meta_delay:?}");
+        assert_eq!(status, StatusCode::OK, "{case}: {json}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{case}"
+        );
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![(SETTLED_BATCH, FAKE_BATCH_DEPTH, true, propagating)],
-            "stalled head {head}"
+            vec![(batch, FAKE_BATCH_DEPTH, true, propagating)],
+            "{case}"
         );
     }
 }

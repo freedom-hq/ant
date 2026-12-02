@@ -54,11 +54,17 @@ const CONNECT_UNSEEN_DELAY: Duration = Duration::from_secs(5);
 const CONNECT_FRESH_BLOCKS: u64 = 10 + 4;
 
 /// Bound on `POST /v0/storage/connect`'s best-effort age reads (the
-/// batch's creation block and the head), counted from the start of each
-/// read attempt. Shorter than [`CHAIN_RPC_TIMEOUT`], which bounds the
-/// whole attempt, so a stalled age read is given up on (and handled like
-/// a failed one) before it can time the required reads out with it.
+/// batch's creation block and the head), counted from when they start,
+/// after the batch's owner read. Shorter than [`CHAIN_RPC_TIMEOUT`],
+/// which bounds the whole attempt, so a stalled age read is given up on
+/// (and handled like a failed one) before it can time the required reads
+/// out with it; after a slow owner read, the age reads are cut to end
+/// [`CONNECT_AGE_MARGIN`] before that bound instead.
 const CONNECT_AGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long before the attempt's [`CHAIN_RPC_TIMEOUT`] the age reads are
+/// given up on at the latest, leaving the balance read room to land.
+const CONNECT_AGE_MARGIN: Duration = Duration::from_secs(1);
 
 /// Read-only Gnosis views the chain-backed endpoints need. All amounts
 /// are PLUR/wei lower-128 bits (enough for any sane balance) returned as
@@ -2057,16 +2063,22 @@ pub async fn storage_connect(
             // The age reads get their own, shorter deadline: a read that
             // stalls rather than errors must not hold the attempt until
             // the outer timeout fires and fails the whole connect.
-            let age_deadline = tokio::time::Instant::now() + CONNECT_AGE_TIMEOUT;
+            // It counts from when they start, after the owner read, so a
+            // slow owner read doesn't eat their budget, but is capped short
+            // of the attempt's own bound, so they are still given up on
+            // before it fires.
+            let attempt_deadline = tokio::time::Instant::now() + CHAIN_RPC_TIMEOUT;
+            let meta = chain.reader.batch_meta(batch_id).await?;
+            if meta.owner == [0u8; 20] {
+                return Ok::<_, String>((meta, 0, None));
+            }
+            let age_deadline = (tokio::time::Instant::now() + CONNECT_AGE_TIMEOUT)
+                .min(attempt_deadline - CONNECT_AGE_MARGIN);
             let age_read = |fut| async move {
                 tokio::time::timeout_at(age_deadline, fut)
                     .await
                     .unwrap_or_else(|_| Err("timed out".to_string()))
             };
-            let meta = chain.reader.batch_meta(batch_id).await?;
-            if meta.owner == [0u8; 20] {
-                return Ok::<_, String>((meta, 0, None));
-            }
             let (remaining, updated, head) = tokio::join!(
                 chain.reader.batch_remaining_balance(batch_id),
                 age_read(chain.reader.batch_last_updated_block(batch_id)),
