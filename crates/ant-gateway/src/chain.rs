@@ -53,6 +53,13 @@ const CONNECT_UNSEEN_DELAY: Duration = Duration::from_secs(5);
 /// trails the head (`BATCH_PROPAGATION` in `ant-p2p`).
 const CONNECT_FRESH_BLOCKS: u64 = 10 + 4;
 
+/// Bound on `POST /v0/storage/connect`'s best-effort age reads (the
+/// batch's creation block and the head), counted from the start of each
+/// read attempt. Shorter than [`CHAIN_RPC_TIMEOUT`], which bounds the
+/// whole attempt, so a stalled age read is given up on (and handled like
+/// a failed one) before it can time the required reads out with it.
+const CONNECT_AGE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Read-only Gnosis views the chain-backed endpoints need. All amounts
 /// are PLUR/wei lower-128 bits (enough for any sane balance) returned as
 /// `u128`; the handlers stringify them into bee's bigint-as-string JSON.
@@ -2003,6 +2010,9 @@ pub struct ConnectBody {
 /// the node's own buy. The answer's `relay` is the
 /// batch's binding after the call: the given one, or, without `relay` in
 /// the body, whatever binding the batch already had (`null`: direct push).
+/// The batch's age is read best-effort: a creation block or head that
+/// fails, or stalls past [`CONNECT_AGE_TIMEOUT`], doesn't fail the
+/// connect; only the owner and balance reads are required.
 ///
 /// A malformed `relay` is refused (`400`) before anything is read or
 /// registered. A batch whose owner reads as zero is re-read for up to
@@ -2044,18 +2054,27 @@ pub async fn storage_connect(
     let mut rereads = 0;
     let (meta, remaining, created) = loop {
         let read = tokio::time::timeout(CHAIN_RPC_TIMEOUT, async {
+            // The age reads get their own, shorter deadline: a read that
+            // stalls rather than errors must not hold the attempt until
+            // the outer timeout fires and fails the whole connect.
+            let age_deadline = tokio::time::Instant::now() + CONNECT_AGE_TIMEOUT;
+            let age_read = |fut| async move {
+                tokio::time::timeout_at(age_deadline, fut)
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".to_string()))
+            };
             let meta = chain.reader.batch_meta(batch_id).await?;
             if meta.owner == [0u8; 20] {
                 return Ok::<_, String>((meta, 0, None));
             }
             let (remaining, updated, head) = tokio::join!(
                 chain.reader.batch_remaining_balance(batch_id),
-                chain.reader.batch_last_updated_block(batch_id),
-                chain.reader.block_number(),
+                age_read(chain.reader.batch_last_updated_block(batch_id)),
+                age_read(chain.reader.block_number()),
             );
             // The batch's age only decides how it is registered (see
-            // `bought_at_block` below), so a failed read of it doesn't
-            // fail the connect. Without its creation block, the batch
+            // `bought_at_block` below), so a failed or stalled read of it
+            // doesn't fail the connect. Without its creation block, the batch
             // is taken as fresh, as of the head: at worst it reads
             // `propagating` for a minute, and uploads still go ahead.
             // Without the head, it is registered as an ordinary batch.

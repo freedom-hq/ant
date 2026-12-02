@@ -2854,6 +2854,81 @@ async fn storage_connect_without_the_head_registers_an_ordinary_batch() {
     );
 }
 
+/// An age read that stalls rather than errors doesn't fail
+/// `POST /v0/storage/connect` either: it is given up on after its own,
+/// shorter deadline and handled like a failed one, instead of holding the
+/// read until the whole attempt times out with `504`.
+#[tokio::test(start_paused = true)]
+async fn storage_connect_survives_a_stalled_age_read() {
+    struct Stalls {
+        head: bool,
+    }
+    #[async_trait]
+    impl ChainReader for Stalls {
+        async fn block_number(&self) -> Result<u64, String> {
+            if self.head {
+                std::future::pending::<()>().await;
+            }
+            FakeChain.block_number().await
+        }
+        async fn current_price(&self) -> Result<u128, String> {
+            FakeChain.current_price().await
+        }
+        async fn total_amount(&self) -> Result<u128, String> {
+            FakeChain.total_amount().await
+        }
+        async fn bzz_balance(&self, who: [u8; 20]) -> Result<u128, String> {
+            FakeChain.bzz_balance(who).await
+        }
+        async fn native_balance(&self, who: [u8; 20]) -> Result<u128, String> {
+            FakeChain.native_balance(who).await
+        }
+        async fn chequebook_balance(&self, cb: [u8; 20]) -> Result<u128, String> {
+            FakeChain.chequebook_balance(cb).await
+        }
+        async fn chequebook_total_paid_out(&self, cb: [u8; 20]) -> Result<u128, String> {
+            FakeChain.chequebook_total_paid_out(cb).await
+        }
+        async fn batch_meta(&self, id: [u8; 32]) -> Result<ant_gateway::BatchMetaView, String> {
+            FakeChain.batch_meta(id).await
+        }
+        async fn batch_remaining_balance(&self, id: [u8; 32]) -> Result<u128, String> {
+            FakeChain.batch_remaining_balance(id).await
+        }
+        async fn batch_last_updated_block(&self, id: [u8; 32]) -> Result<u64, String> {
+            if !self.head {
+                std::future::pending::<()>().await;
+            }
+            FakeChain.batch_last_updated_block(id).await
+        }
+    }
+    // A stalled head: registered as an ordinary batch. A stalled
+    // creation block: taken as fresh, as of the head.
+    for (head, propagating) in [(true, None), (false, Some(FAKE_HEAD))] {
+        let ctx = Arc::new(ChainContext {
+            reader: Arc::new(Stalls { head }),
+            wallet_eth: [0x11; 20],
+            stamp_owner: None,
+            chequebook: ChequebookSlot::new(None),
+            chain_id: 100,
+            writer: None,
+            writes: WriteGate::default(),
+            tx_lock: WalletTxLock::default(),
+        });
+        let (router, seen) = status_router_recording_registrations(snapshot_with_one_peer(), ctx);
+        let body = format!(r#"{{"batchId":"{}"}}"#, hex::encode(SETTLED_BATCH));
+        let started = tokio::time::Instant::now();
+        let (status, json) = connect(router, &body, &[]).await;
+        assert_eq!(status, StatusCode::OK, "stalled head {head}: {json}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(SETTLED_BATCH, FAKE_BATCH_DEPTH, true, propagating)],
+            "stalled head {head}"
+        );
+    }
+}
+
 /// With antd's legacy `--postage-owner-key`, stamps are signed by that
 /// key, not the wallet: a batch it owns is adopted, and one the wallet
 /// owns is refused, naming the stamp key, since its stamps would never
