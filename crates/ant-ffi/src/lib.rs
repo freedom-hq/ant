@@ -2956,9 +2956,12 @@ pub unsafe extern "C" fn ant_wallet_balance(
 ///
 /// Returns JSON `{"reference","retrievable","total_chunks",
 /// "leaf_chunks","intermediate_chunks","checked_chunks",
-/// "retrievable_chunks","sampled_leaves","sources","error"?}`.
+/// "retrievable_chunks","sampled_leaves","shallow_leaves",
+/// "unconfirmed_leaves","sources","error"?}`.
 /// `retrievable` is true iff the data root and every interior node were
-/// fetched and every sampled leaf came back from at least one peer;
+/// fetched and every sampled leaf came back from at least one peer; a
+/// leaf whose read-back was starved by our own peer accounting
+/// (`unconfirmed_leaves`) didn't come back, so it withholds `retrievable`;
 /// `sources` is the minimum distinct-route count observed across sampled
 /// leaves (a replication floor).
 ///

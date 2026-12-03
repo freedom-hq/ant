@@ -3449,7 +3449,9 @@ fn handle_control_command(
             let peers_rx = state.peers_watch.subscribe();
             let control = control.clone();
             let net = VerifyNet::from_state(state);
-            tokio::spawn(async move {
+            // Abandoned by its caller, the read-back stops (see
+            // `answer_unless_abandoned`).
+            tokio::spawn(answer_unless_abandoned(ack, async move {
                 // Serialise with any other in-flight verification (see
                 // `SwarmState::verify_gate`).
                 let _gate = net
@@ -3459,8 +3461,16 @@ fn handle_control_command(
                     .await
                     .expect("verify gate semaphore closed");
                 let fetcher = net.fetcher(control.clone(), peers_rx);
+                // A chunk nobody was asked about (every closest peer
+                // skipped by our own accounting) is `unchecked`; one whose
+                // routed fetch gave up with its pool overdraft-starved is
+                // `unconfirmed` (R4-F1 on PR #355). Neither is missing.
+                let mut unchecked = Vec::new();
+                let mut unconfirmed = Vec::new();
                 let missing = if probes == 0 {
-                    verify_chunks_present(&fetcher, &addresses).await
+                    let routed = verify_chunks_present(&fetcher, &addresses).await;
+                    unconfirmed = routed.starved;
+                    routed.missing
                 } else {
                     // Heal path: no UI to drive, so no progress sink and no
                     // cancellation. The automatic heals (`include_shallow ==
@@ -3474,23 +3484,31 @@ fn handle_control_command(
                         &control, &peers, &fetcher, &addresses, probes, &net, None, 0, None,
                     )
                     .await;
+                    unchecked = presence.unchecked;
                     if include_shallow {
+                        // A probe miss is missing here whatever the route
+                        // said, so nothing is unconfirmed.
                         presence.probe_missing
                     } else {
+                        unconfirmed = presence.unconfirmed;
                         presence.confirmed_missing
                     }
                 };
+                let hexes = |set: &[[u8; 32]]| {
+                    set.iter()
+                        .map(|a| format!("0x{}", hex::encode(a)))
+                        .collect::<Vec<_>>()
+                };
                 let body = serde_json::json!({
                     "checked": addresses.len(),
-                    "missing": missing
-                        .iter()
-                        .map(|a| format!("0x{}", hex::encode(a)))
-                        .collect::<Vec<_>>(),
+                    "missing": hexes(&missing),
+                    "unchecked": hexes(&unchecked),
+                    "unconfirmed": hexes(&unconfirmed),
                 });
-                let _ = ack.send(ControlAck::Ok {
+                ControlAck::Ok {
                     message: body.to_string(),
-                });
-            });
+                }
+            }));
         }
         ControlCommand::PushChunk {
             wire,
@@ -8447,6 +8465,15 @@ async fn probe_leaf_sources(
 /// `RETRIEVE_TIMEOUT` of having been sent. `cancel` is polled every
 /// [`PROBE_CANCEL_POLL`].
 ///
+/// The same hand-off happens when the probe itself is dropped with its
+/// request still open: `VerifyChunksPresent` runs under
+/// [`answer_unless_abandoned`], which drops the whole read-back (and so
+/// every probe in it) once its caller gives up, with no cancel flag set.
+/// A request already sent then still finishes in a detached task and
+/// records its debit ([`PendingProbe`]'s `Drop`), the way the routed
+/// fetcher's `InFlight` drop hands its requests to `spawn_drain_losers`
+/// (R1-F1 of the 1203-0004 round on PR #355).
+///
 /// Returns whether `fetch` delivered within `timeout`. `on_delivered`
 /// runs at most once, on an in-time or late delivery, never on a failure.
 async fn probe_draining_late_delivery<F, D>(
@@ -8459,40 +8486,100 @@ where
     F: std::future::Future<Output = bool> + Send + 'static,
     D: FnOnce() + Send + 'static,
 {
-    let mut fetch = Box::pin(fetch);
-    match tokio::time::timeout(timeout, &mut fetch).await {
-        Ok(true) => {
-            on_delivered();
-            true
-        }
-        Ok(false) => false,
-        Err(_) => {
-            let cancelled = async {
-                loop {
-                    if cancel
-                        .as_ref()
-                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                    {
-                        return;
-                    }
-                    tokio::time::sleep(PROBE_CANCEL_POLL).await;
-                }
-            };
-            tokio::select! {
-                delivered = &mut fetch => {
-                    if delivered {
-                        on_delivered();
-                    }
-                }
-                () = cancelled => {
-                    tokio::spawn(async move {
-                        if fetch.await {
-                            on_delivered();
-                        }
-                    });
-                }
+    let mut pending = PendingProbe {
+        fetch: Some(Box::pin(fetch)),
+        on_delivered: Some(on_delivered),
+        sent: false,
+    };
+    if let Ok(delivered) = tokio::time::timeout(timeout, pending.poll_fetch()).await {
+        pending.settle(delivered);
+        return delivered;
+    }
+    let cancelled = async {
+        loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return;
             }
-            false
+            tokio::time::sleep(PROBE_CANCEL_POLL).await;
+        }
+    };
+    tokio::select! {
+        delivered = pending.poll_fetch() => pending.settle(delivered),
+        // Dropping `pending` hands the open request off.
+        () = cancelled => {}
+    }
+    false
+}
+
+/// A probe's request and its debit hook. Dropped while the request is
+/// still open (a cancelled verify, or an abandoned read-back dropping the
+/// probe's future outright), it hands the request to a detached task
+/// that reads it to the end and runs `on_delivered` on a delivery, so a
+/// debit bee already applied still reaches the accounting mirror. The
+/// task ends within `retrieve_chunk`'s `RETRIEVE_TIMEOUT` of the send.
+struct PendingProbe<F, D>
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+    D: FnOnce() + Send + 'static,
+{
+    /// `None` once the request has ended (or been handed off).
+    fetch: Option<std::pin::Pin<Box<F>>>,
+    on_delivered: Option<D>,
+    /// Whether `fetch` has been polled, i.e. may have put a request on
+    /// the wire. A request never sent costs nothing, and is not sent on
+    /// drop either.
+    sent: bool,
+}
+
+impl<F, D> PendingProbe<F, D>
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+    D: FnOnce() + Send + 'static,
+{
+    /// Drive the request; resolves when it ends. Cancel-safe: dropping
+    /// this future leaves the request in `self`.
+    fn poll_fetch(&mut self) -> impl std::future::Future<Output = bool> + '_ {
+        std::future::poll_fn(move |cx| {
+            self.sent = true;
+            let fetch = self.fetch.as_mut().expect("probe request already ended");
+            std::future::Future::poll(fetch.as_mut(), cx)
+        })
+    }
+
+    /// The request ended: record its debit on a delivery.
+    fn settle(&mut self, delivered: bool) {
+        self.fetch = None;
+        if delivered {
+            if let Some(on_delivered) = self.on_delivered.take() {
+                on_delivered();
+            }
+        }
+    }
+}
+
+impl<F, D> Drop for PendingProbe<F, D>
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+    D: FnOnce() + Send + 'static,
+{
+    fn drop(&mut self) {
+        if !self.sent {
+            return;
+        }
+        let (Some(fetch), Some(on_delivered)) = (self.fetch.take(), self.on_delivered.take())
+        else {
+            return;
+        };
+        // No runtime (process shutting down): nothing left to settle with.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if fetch.await {
+                    on_delivered();
+                }
+            });
         }
     }
 }
@@ -8501,38 +8588,112 @@ where
 /// cancel flag ([`probe_draining_late_delivery`]).
 const PROBE_CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Outcome of the routed read-back ([`verify_chunks_present`]).
+struct RoutedPresence {
+    /// Addresses the routed download could not retrieve.
+    missing: Vec<[u8; 32]>,
+    /// Addresses whose routed download gave up with the peer pool
+    /// overdraft-starved ([`ant_retrieval::fetcher::FetchExhausted`]'s
+    /// `pool_starved`): peers it never asked because our own accounting
+    /// skipped them. On a busy relay those are the very neighbourhood
+    /// peers its own deep pushes drained, so such a miss says nothing
+    /// about the network; it is in neither set's verdict (R4-F1 on PR
+    /// #355).
+    starved: Vec<[u8; 32]>,
+}
+
+/// Answers `ack` with `work`'s reply, unless the caller stops waiting
+/// first: a caller that gives up drops its receiver, and `work` is then
+/// dropped too, with whatever it holds. `VerifyChunksPresent` runs its
+/// read-back this way. Its callers give up after a timeout (the relay
+/// heal's and the upload heal's) or on an aborted upload heal. Left to
+/// run, an abandoned read-back would go on paying for probes whose answer
+/// nobody reads, and hold `verify_gate` against the caller's next try
+/// (R6-M1 on PR #355). Requests it already sent are not lost with it: the
+/// routed fetcher's `InFlight` and each neighbourhood probe's
+/// [`PendingProbe`] hand theirs to a detached task on drop, so a debit bee
+/// already applied still reaches the accounting mirror.
+async fn answer_unless_abandoned(
+    mut ack: oneshot::Sender<ControlAck>,
+    work: impl std::future::Future<Output = ControlAck>,
+) {
+    tokio::select! {
+        reply = work => {
+            let _ = ack.send(reply);
+        }
+        () = ack.closed() => {}
+    }
+}
+
 /// Read back a specific set of chunk addresses network-only and return
-/// the subset that could not be retrieved. Uses the cache-free
-/// `RoutingFetcher` (the real download path: closest-first through
-/// forwarder peers, hedged, with error backfill) and a bounded
+/// the subset that could not be retrieved, apart from those whose fetch
+/// was starved by our own accounting ([`RoutedPresence`]). Uses the
+/// cache-free `RoutingFetcher` (the real download path: closest-first
+/// through forwarder peers, hedged, with error backfill) and a bounded
 /// concurrency window so a large file's heal check doesn't open
 /// thousands of simultaneous streams. Backs the upload self-heal loop.
 async fn verify_chunks_present(
     fetcher: &ant_retrieval::RoutingFetcher,
     addresses: &[[u8; 32]],
-) -> Vec<[u8; 32]> {
+) -> RoutedPresence {
     use futures::stream::StreamExt;
 
+    /// One address's routed read-back.
+    enum Routed {
+        Present,
+        Missing,
+        Starved,
+    }
+
     const CONCURRENCY: usize = 16;
-    // A chunk that hits this cap is reported unreachable, but the
+    // A chunk that hits this cap is reported unreachable (missing, not
+    // starved: a fetch cut off here carries no typed error), but the
     // fetcher's in-flight requests are not dropped with it: they finish
     // in the fetcher's loser drain (within `RETRIEVE_TIMEOUT`) so a late
     // delivery's debit still reaches the accounting mirror. They keep
     // their process-wide retrieval permits (`VerifyNet::inflight`) until
     // then, which is what bounds them once outside `CONCURRENCY`.
-    const PER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+    //
+    // It outlasts one retrieval attempt (ant-retrieval's 30 s
+    // `RETRIEVE_TIMEOUT`) so a fetch whose only unskipped peer never
+    // answers still ends with the fetcher's own error, and a starved
+    // pool reads as starved rather than as a timeout (R4-F1 on PR #355;
+    // at 25 s that case was cut off first and counted missing). Worst
+    // case per 512-address batch: 32 waves of 35 s, ~19 min for a batch
+    // whose every address times out, past both the relay's and the
+    // upload heal's 10 min batch ceilings (as 25 s, ~13 min, already
+    // was); those ceilings then end the read-back inconclusive.
+    const PER_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
-    futures::stream::iter(addresses.iter().copied().map(|addr| async move {
-        let reachable = matches!(
-            tokio::time::timeout(PER_CHUNK_TIMEOUT, fetcher.fetch(addr)).await,
-            Ok(Ok(_))
-        );
-        (addr, reachable)
-    }))
-    .buffer_unordered(CONCURRENCY)
-    .filter_map(|(addr, reachable)| async move { (!reachable).then_some(addr) })
-    .collect()
-    .await
+    let routed: Vec<([u8; 32], Routed)> =
+        futures::stream::iter(addresses.iter().copied().map(|addr| async move {
+            let outcome = match tokio::time::timeout(PER_CHUNK_TIMEOUT, fetcher.fetch(addr)).await {
+                Ok(Ok(_)) => Routed::Present,
+                Ok(Err(e))
+                    if ant_retrieval::fetcher::FetchExhausted::find(&*e)
+                        .is_some_and(|x| x.pool_starved) =>
+                {
+                    Routed::Starved
+                }
+                _ => Routed::Missing,
+            };
+            (addr, outcome)
+        }))
+        .buffer_unordered(CONCURRENCY)
+        .collect()
+        .await;
+    let mut out = RoutedPresence {
+        missing: Vec::new(),
+        starved: Vec::new(),
+    };
+    for (addr, outcome) in routed {
+        match outcome {
+            Routed::Present => {}
+            Routed::Missing => out.missing.push(addr),
+            Routed::Starved => out.starved.push(addr),
+        }
+    }
+    out
 }
 
 /// Outcome of the two-stage deep presence check
@@ -8550,9 +8711,27 @@ async fn verify_chunks_present(
 ///   i.e. no route serves it at all. This is the only safe basis for a
 ///   re-push (re-pushing a merely-shallow chunk from probe noise was the
 ///   regression that motivated the routed confirmation pass).
+/// - `unchecked` is neither: every one of the leaf's closest peers was
+///   skipped by admission control (`answered == 0`, see [`LeafProbe`]),
+///   so nobody was asked. It is in neither list above, so it reads as
+///   present to a caller that only looks at those; one that must not
+///   call an unasked chunk present (the relay's durability verdict)
+///   treats it as inconclusive and asks again later.
+/// - `unconfirmed` is the subset of `probe_missing` whose routed
+///   confirmation gave up with its pool overdraft-starved
+///   ([`RoutedPresence::starved`]): the route skipped the peers our own
+///   accounting had drained, so whether any route serves it is unknown.
+///   It is not in `confirmed_missing`; a caller keying on that set must
+///   not read it as present either (R4-F1 on PR #355). A routed fetch
+///   cut off by [`verify_chunks_present`]'s per-chunk cap is still
+///   confirmed missing: it carries no typed error to tell. A caller keying on
+///   `probe_missing` has its answer already: a neighbourhood peer did
+///   say "not there".
 struct DeepPresence {
     probe_missing: Vec<[u8; 32]>,
     confirmed_missing: Vec<[u8; 32]>,
+    unchecked: Vec<[u8; 32]>,
+    unconfirmed: Vec<[u8; 32]>,
 }
 
 /// Deep read-back: for each address, first probe its `probes` closest
@@ -8613,8 +8792,16 @@ async fn verify_chunks_present_deep(
     const CONCURRENCY: usize = 16;
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+    /// One leaf's probe outcome.
+    enum Probed {
+        Present,
+        Missing,
+        /// Every candidate skipped by admission control: nobody asked.
+        Unchecked,
+    }
+
     let checked = Arc::new(AtomicUsize::new(0));
-    let probe_missing: Vec<[u8; 32]> =
+    let probed: Vec<([u8; 32], Probed)> =
         futures::stream::iter(addresses.iter().copied().map(|addr| {
             let checked = checked.clone();
             let progress = progress.clone();
@@ -8623,7 +8810,7 @@ async fn verify_chunks_present_deep(
                 if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                     // Skip remaining work; not flagged so the partial set stays
                     // clean (discarded by the caller on cancel anyway).
-                    return (addr, true);
+                    return (addr, Probed::Present);
                 }
                 let probe = probe_leaf_sources(
                     control,
@@ -8645,21 +8832,38 @@ async fn verify_chunks_present_deep(
                 // Flag as a probe miss only when we actually reached at
                 // least one of its closest peers and none had it. If every
                 // candidate was admission-control-saturated (`answered ==
-                // 0`) we learned nothing — treat it as present (unknown) so
-                // our own spent budget can't manufacture shallow chunks.
-                let present = probe.hits > 0 || probe.answered == 0;
-                (addr, present)
+                // 0`) we learned nothing: it is reported `unchecked`, never
+                // as a miss, so our own spent budget can't manufacture
+                // shallow chunks (and never as a verified hit either).
+                let outcome = if probe.hits > 0 {
+                    Probed::Present
+                } else if probe.answered == 0 {
+                    Probed::Unchecked
+                } else {
+                    Probed::Missing
+                };
+                (addr, outcome)
             }
         }))
         .buffer_unordered(CONCURRENCY)
-        .filter_map(|(addr, present)| async move { (!present).then_some(addr) })
         .collect()
         .await;
+    let mut probe_missing = Vec::new();
+    let mut unchecked = Vec::new();
+    for (addr, outcome) in probed {
+        match outcome {
+            Probed::Present => {}
+            Probed::Missing => probe_missing.push(addr),
+            Probed::Unchecked => unchecked.push(addr),
+        }
+    }
 
     if probe_missing.is_empty() {
         return DeepPresence {
             probe_missing,
             confirmed_missing: Vec::new(),
+            unchecked,
+            unconfirmed: Vec::new(),
         };
     }
     debug!(
@@ -8668,10 +8872,12 @@ async fn verify_chunks_present_deep(
         checked = addresses.len(),
         "deep probes missed some chunks; confirming via routed fetch before declaring genuinely missing",
     );
-    let confirmed_missing = verify_chunks_present(fetcher, &probe_missing).await;
+    let routed = verify_chunks_present(fetcher, &probe_missing).await;
     DeepPresence {
         probe_missing,
-        confirmed_missing,
+        confirmed_missing: routed.missing,
+        unchecked,
+        unconfirmed: routed.starved,
     }
 }
 
@@ -8745,6 +8951,46 @@ const SOURCE_PROBE_SAMPLE: usize = 24;
 /// means.
 const VERIFY_DEEP_PROBES: usize = 4;
 
+/// Leaf tallies behind [`verify_propagation_deep`]'s verdict, from the
+/// sampled leaves' [`DeepPresence`].
+#[derive(Debug, PartialEq, Eq)]
+struct LeafCounts {
+    /// Leaves no neighbourhood probe returned — the gateway-reachability
+    /// signal. Non-zero means at least one leaf only landed shallow, is
+    /// gone, or couldn't be confirmed either way.
+    neighbourhood_missing: usize,
+    /// Leaves genuinely unreachable from any route; a subset of
+    /// `neighbourhood_missing`.
+    missing: usize,
+    /// Probe misses whose routed confirmation was starved by our own
+    /// accounting (`DeepPresence::unconfirmed`): no route was asked enough
+    /// to say either way. Not proven lost, but not proven present either,
+    /// so they don't count as retrievable — `retrievable` is the app's
+    /// "Stored safely" verdict, and no route returned these leaves (R5-F1
+    /// on PR #355). Kept apart from `missing` so a caller can tell
+    /// "couldn't check" from "gone".
+    unconfirmed: usize,
+    /// Leaves that exist but only via the uploader's privileged routed
+    /// link, not their own closest peers — present (the route returned
+    /// them) yet not durably placed.
+    shallow: usize,
+    /// Sampled leaves some route returned (or no probe missed).
+    retrievable: usize,
+}
+
+fn leaf_counts(sampled_leaves: usize, presence: &DeepPresence) -> LeafCounts {
+    let neighbourhood_missing = presence.probe_missing.len();
+    let missing = presence.confirmed_missing.len();
+    let unconfirmed = presence.unconfirmed.len();
+    LeafCounts {
+        neighbourhood_missing,
+        missing,
+        unconfirmed,
+        shallow: neighbourhood_missing.saturating_sub(missing + unconfirmed),
+        retrievable: sampled_leaves.saturating_sub(missing + unconfirmed),
+    }
+}
+
 /// Deep propagation check: resolve the manifest at `reference` to its
 /// data root, enumerate the file's chunk tree (fetching every interior
 /// node network-only, which proves the skeleton is retrievable), then
@@ -8815,6 +9061,7 @@ async fn verify_propagation_deep(
             "retrievable_chunks": 0,
             "sampled_leaves": 0,
             "shallow_leaves": 0,
+            "unconfirmed_leaves": 0,
             "sources": 0,
             "error": msg,
         })
@@ -8938,17 +9185,13 @@ async fn verify_propagation_deep(
     if cancelled() {
         return cancelled_body();
     }
-    // Leaves no neighbourhood probe returned — the gateway-reachability
-    // signal. A non-empty set means at least one leaf only landed shallow
-    // (or is gone), so a third party routing closest-first can't get it.
-    let neighbourhood_missing = presence.probe_missing.len();
-    // Leaves genuinely unreachable from any route (the hard "not
-    // retrievable" basis); a subset of `neighbourhood_missing`.
-    let missing = presence.confirmed_missing;
-    // Leaves that exist but only via the uploader's privileged routed
-    // link, not their own closest peers — present yet not durably placed.
-    let shallow_leaves = neighbourhood_missing.saturating_sub(missing.len());
-    let leaves_retrievable = sampled_leaves - missing.len();
+    let LeafCounts {
+        neighbourhood_missing,
+        missing,
+        unconfirmed,
+        shallow: shallow_leaves,
+        retrievable: leaves_retrievable,
+    } = leaf_counts(sampled_leaves, &presence);
 
     // Informational replication floor: how many of a chunk's own closest
     // peers hold it directly (route diversity), separate from whether it's
@@ -9032,8 +9275,9 @@ async fn verify_propagation_deep(
     // Intermediates are retrievable by construction (enumeration fetched
     // them). `retrievable` means "exists somewhere" — every checked leaf
     // came back on at least one route, possibly the uploader's privileged
-    // link.
-    let retrievable = total_chunks > 0 && missing.is_empty();
+    // link. A leaf no route returned (confirmed missing *or* unconfirmed)
+    // withholds it.
+    let retrievable = total_chunks > 0 && missing == 0 && unconfirmed == 0;
     // `fully_replicated` is the stronger, third-party verdict the UI shows
     // as the confident "Verified": every checked leaf is reachable from
     // its *own* closest peers (the gateway vantage, not the uploader's
@@ -9054,6 +9298,7 @@ async fn verify_propagation_deep(
         "retrievable_chunks": retrievable_chunks,
         "sampled_leaves": sampled_leaves,
         "shallow_leaves": shallow_leaves,
+        "unconfirmed_leaves": unconfirmed,
         "sources": min_sources,
     })
 }
@@ -11769,6 +12014,79 @@ mod tests {
             Some((1_000, 0)),
             "the detached request's debit must still land in the mirror",
         );
+    }
+
+    /// R1-F1 (1203-0004 round) on PR #355: a read-back its caller abandons
+    /// is dropped whole by `answer_unless_abandoned`, with no cancel flag
+    /// set. A probe request still open then, before its answer timeout or
+    /// while waiting out a late delivery, must still finish detached and
+    /// record its debit in the mirror.
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_read_back_still_records_probe_debits() {
+        use ant_retrieval::accounting::Accounting;
+        use std::time::Duration;
+        // Caller gives up before the 15 s answer timeout, and after it.
+        for abandon_at in [5u64, 16] {
+            let acc = Arc::new(Accounting::new());
+            let peer = pid();
+            let guard = acc.try_reserve(peer, 1_000).expect("reserve");
+            let fetch = async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                true
+            };
+            let (ack, rx) = oneshot::channel();
+            let task = tokio::spawn(answer_unless_abandoned(ack, async move {
+                let _ =
+                    probe_draining_late_delivery(fetch, Duration::from_secs(15), None, move || {
+                        guard.apply();
+                    })
+                    .await;
+                ControlAck::Ok {
+                    message: String::new(),
+                }
+            }));
+            tokio::time::sleep(Duration::from_secs(abandon_at)).await;
+            drop(rx);
+            task.await.unwrap();
+            assert_eq!(
+                acc.debug_snapshot(&peer),
+                Some((0, 1_000)),
+                "still in flight"
+            );
+            tokio::time::sleep(Duration::from_secs(21 - abandon_at)).await;
+            assert_eq!(
+                acc.debug_snapshot(&peer),
+                Some((1_000, 0)),
+                "abandoned at {abandon_at}s: the delivered probe's debit must land in the mirror",
+            );
+        }
+    }
+
+    /// A probe dropped before its request was ever polled sends nothing,
+    /// so nothing is handed off and the reservation is just released.
+    #[tokio::test(start_paused = true)]
+    async fn unpolled_probe_drop_sends_nothing() {
+        use ant_retrieval::accounting::Accounting;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let acc = Arc::new(Accounting::new());
+        let peer = pid();
+        let guard = acc.try_reserve(peer, 1_000).expect("reserve");
+        let polled = Arc::new(AtomicBool::new(false));
+        let p = polled.clone();
+        let probe = probe_draining_late_delivery(
+            async move {
+                p.store(true, Ordering::SeqCst);
+                true
+            },
+            Duration::from_secs(10),
+            None,
+            move || guard.apply(),
+        );
+        drop(probe);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(!polled.load(Ordering::SeqCst));
+        assert_eq!(acc.debug_snapshot(&peer), Some((0, 0)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -16776,5 +17094,199 @@ mod tests {
         state.prune_dial_backoff(later);
         assert!(!state.dial_backoff.contains_key(&gossiped));
         assert!(state.dial_backoff.contains_key(&fresh));
+    }
+
+    /// A chunk whose closest peers are all past our own overdraft limit
+    /// can't be probed at all. It must not read as present to a caller
+    /// that reports durability (the relay heal): it comes back
+    /// `unchecked`, in neither missing list.
+    #[tokio::test]
+    async fn a_chunk_whose_closest_peers_are_all_saturated_is_unchecked() {
+        use ant_retrieval::accounting::Accounting;
+        let accounting = Arc::new(Accounting::new());
+        let peers: Vec<(PeerId, Overlay)> = (0..4u8).map(|i| (PeerId::random(), [i; 32])).collect();
+        for (peer, _) in &peers {
+            accounting.debit(*peer, u64::MAX / 4);
+            assert!(accounting.try_reserve(*peer, 1).is_none());
+        }
+        let net = VerifyNet {
+            inflight: Arc::new(Semaphore::new(RETRIEVAL_INFLIGHT_CAP)),
+            payment_notify: None,
+            accounting: Some(accounting),
+            verify_gate: Arc::new(Semaphore::new(1)),
+        };
+        let control = libp2p_stream::Behaviour::default().new_control();
+        let (_peers_tx, peers_rx) = watch::channel(peers.clone());
+        let fetcher = net.fetcher(control.clone(), peers_rx);
+        // An address nobody holds.
+        let addr = [0x5a; 32];
+        let presence =
+            verify_chunks_present_deep(&control, &peers, &fetcher, &[addr], 4, &net, None, 0, None)
+                .await;
+        assert_eq!(presence.probe_missing, Vec::<[u8; 32]>::new());
+        assert_eq!(presence.confirmed_missing, Vec::<[u8; 32]>::new());
+        assert_eq!(presence.unchecked, vec![addr]);
+    }
+
+    /// A probe miss whose routed confirmation skips the same saturated
+    /// peers and gives up starved was never asked about by the route: it
+    /// must come back `unconfirmed`, not in `confirmed_missing`, or the
+    /// relay heal re-pushes it and finally settles it lost although its
+    /// neighbourhood was never asked (R4-F1 on PR #355). The finding's own
+    /// shape: 3 of the chunk's 4 closest peers past our overdraft limit,
+    /// the 4th (never connected) silent, the same 4 peers for the probes
+    /// and the route. The route's one attempt runs its full 30 s timeout,
+    /// so the per-chunk cap must outlast it. With no peer saturated, the
+    /// same miss is confirmed.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_miss_whose_route_is_starved_is_unconfirmed() {
+        use ant_retrieval::accounting::Accounting;
+        for saturate in [true, false] {
+            let accounting = Arc::new(Accounting::new());
+            let peers: Vec<(PeerId, Overlay)> =
+                (0..4u8).map(|i| (PeerId::random(), [i; 32])).collect();
+            // An address nobody holds; peer 3 ([3; 32]) is its farthest.
+            let addr = [0x02; 32];
+            if saturate {
+                for (peer, _) in &peers[..3] {
+                    accounting.debit(*peer, u64::MAX / 4);
+                }
+            }
+            let net = VerifyNet {
+                inflight: Arc::new(Semaphore::new(RETRIEVAL_INFLIGHT_CAP)),
+                payment_notify: None,
+                accounting: Some(accounting),
+                verify_gate: Arc::new(Semaphore::new(1)),
+            };
+            let control = libp2p_stream::Behaviour::default().new_control();
+            let (_peers_tx, peers_rx) = watch::channel(peers.clone());
+            let fetcher = net.fetcher(control.clone(), peers_rx);
+            let presence = verify_chunks_present_deep(
+                &control,
+                &peers,
+                &fetcher,
+                &[addr],
+                4,
+                &net,
+                None,
+                0,
+                None,
+            )
+            .await;
+            assert_eq!(presence.probe_missing, vec![addr], "saturate={saturate}");
+            assert_eq!(presence.unchecked, Vec::<[u8; 32]>::new());
+            if saturate {
+                assert_eq!(presence.confirmed_missing, Vec::<[u8; 32]>::new());
+                assert_eq!(presence.unconfirmed, vec![addr]);
+            } else {
+                assert_eq!(presence.confirmed_missing, vec![addr]);
+                assert_eq!(presence.unconfirmed, Vec::<[u8; 32]>::new());
+            }
+        }
+    }
+
+    /// A read-back whose caller stops waiting stops too, and gives the
+    /// verify gate back at once (R6-M1 on PR #355). Four silent peers keep
+    /// the probes waiting out their 15 s timeout. With the receiver
+    /// dropped, the gate is free again within a second; with the caller
+    /// still waiting, the same read-back still holds it then.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_read_back_stops_and_frees_the_verify_gate() {
+        for abandon in [true, false] {
+            let peers: Vec<(PeerId, Overlay)> =
+                (0..4u8).map(|i| (PeerId::random(), [i; 32])).collect();
+            let net = VerifyNet {
+                inflight: Arc::new(Semaphore::new(RETRIEVAL_INFLIGHT_CAP)),
+                payment_notify: None,
+                accounting: None,
+                verify_gate: Arc::new(Semaphore::new(1)),
+            };
+            let gate = net.verify_gate.clone();
+            let control = libp2p_stream::Behaviour::default().new_control();
+            let (_peers_tx, peers_rx) = watch::channel(peers.clone());
+            let (ack, rx) = oneshot::channel();
+            // What `VerifyChunksPresent`'s task runs, its JSON answer aside.
+            let task = tokio::spawn(answer_unless_abandoned(ack, async move {
+                let _gate = net.verify_gate.clone().acquire_owned().await.unwrap();
+                let fetcher = net.fetcher(control.clone(), peers_rx);
+                let _presence = verify_chunks_present_deep(
+                    &control,
+                    &peers,
+                    &fetcher,
+                    &[[0x02; 32]],
+                    4,
+                    &net,
+                    None,
+                    0,
+                    None,
+                )
+                .await;
+                ControlAck::Ok {
+                    message: String::new(),
+                }
+            }));
+            for _ in 0..100 {
+                if gate.available_permits() == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(gate.available_permits(), 0, "the read-back holds the gate");
+
+            let mut rx = Some(rx);
+            if abandon {
+                rx = None;
+            }
+            let freed = tokio::time::timeout(std::time::Duration::from_secs(1), gate.acquire())
+                .await
+                .is_ok();
+            assert_eq!(freed, abandon, "abandon={abandon}");
+
+            drop(rx);
+            tokio::time::timeout(std::time::Duration::from_secs(1), task)
+                .await
+                .expect("the read-back ends once nobody waits for it")
+                .unwrap();
+            assert_eq!(gate.available_permits(), 1);
+        }
+    }
+
+    /// Verify's "Stored safely" verdict (`retrievable`) must not pass a
+    /// leaf no route returned: a probe miss whose routed confirmation was
+    /// starved (`unconfirmed`, as produced by the test above) is neither
+    /// retrievable nor shallow — it is its own count (R5-F1 on PR #355).
+    #[test]
+    fn an_unconfirmed_leaf_is_not_counted_retrievable() {
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let presence = DeepPresence {
+            probe_missing: vec![a, b, c],
+            confirmed_missing: vec![b],
+            unchecked: Vec::new(),
+            unconfirmed: vec![c],
+        };
+        assert_eq!(
+            leaf_counts(10, &presence),
+            LeafCounts {
+                neighbourhood_missing: 3,
+                missing: 1,
+                unconfirmed: 1,
+                shallow: 1,
+                retrievable: 8,
+            }
+        );
+        // The finding's exact input: one probe miss, route starved.
+        let starved_only = DeepPresence {
+            probe_missing: vec![a],
+            confirmed_missing: Vec::new(),
+            unchecked: Vec::new(),
+            unconfirmed: vec![a],
+        };
+        let counts = leaf_counts(1, &starved_only);
+        assert_eq!((counts.missing, counts.unconfirmed), (0, 1));
+        assert_eq!(counts.shallow, 0, "no route returned it, so not shallow");
+        assert_eq!(
+            counts.retrievable, 0,
+            "no route returned it, so not retrievable"
+        );
     }
 }

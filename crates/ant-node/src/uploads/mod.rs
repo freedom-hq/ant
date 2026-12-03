@@ -3969,18 +3969,23 @@ fn collect_heal_addrs(
     Ok(Some(addrs))
 }
 
-/// Parse the `{"checked":N,"missing":["0x..",...]}` body of a
-/// [`ControlCommand::VerifyChunksPresent`] ack into the missing chunk
-/// addresses. Malformed entries are skipped; a wholly unparseable body
-/// yields `None`.
+/// Parse the `{"checked":N,"missing":["0x..",...],"unconfirmed":[...]}`
+/// body of a [`ControlCommand::VerifyChunksPresent`] ack into the chunk
+/// addresses to re-push. `unconfirmed` (a miss whose routed fetch our own
+/// accounting starved) is re-pushed too, as it was before the node split
+/// it out of `missing`: a spare push is cheap, a lost chunk isn't.
+/// `unchecked` (nobody asked at all) reads as present, as before.
+/// Malformed entries are skipped; a wholly unparseable body yields `None`.
 fn parse_missing(message: &str) -> Option<Vec<[u8; 32]>> {
     #[derive(serde::Deserialize)]
     struct Resp {
         missing: Vec<String>,
+        #[serde(default)]
+        unconfirmed: Vec<String>,
     }
     let resp: Resp = serde_json::from_str(message).ok()?;
-    let mut out = Vec::with_capacity(resp.missing.len());
-    for s in resp.missing {
+    let mut out = Vec::with_capacity(resp.missing.len() + resp.unconfirmed.len());
+    for s in resp.missing.into_iter().chain(resp.unconfirmed) {
         let hexstr = s.strip_prefix("0x").unwrap_or(&s);
         let mut addr = [0u8; 32];
         if hex::decode_to_slice(hexstr, &mut addr).is_ok() {
@@ -4299,6 +4304,26 @@ fn resolve_batch_id(job_batch: Option<&str>, default: Option<[u8; 32]>) -> [u8; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The upload heal re-pushes a miss whose routed fetch was starved by
+    /// our own accounting (`unconfirmed`), as it did before the node split
+    /// it out of `missing`; `unchecked` still reads as present, and an
+    /// answer from an older node without either field still parses.
+    #[test]
+    fn heal_read_back_re_pushes_unconfirmed_not_unchecked() {
+        let hx = |b: u8| format!("0x{}", hex::encode([b; 32]));
+        let (a, b, c) = (hx(1), hx(2), hx(3));
+        assert_eq!(
+            parse_missing(&format!(
+                r#"{{"checked":3,"missing":["{a}"],"unchecked":["{b}"],"unconfirmed":["{c}"]}}"#
+            )),
+            Some(vec![[1; 32], [3; 32]])
+        );
+        assert_eq!(
+            parse_missing(&format!(r#"{{"checked":1,"missing":["{a}"]}}"#)),
+            Some(vec![[1; 32]])
+        );
+    }
     use ant_control::ControlCommand;
     use ant_crypto::cac_valid;
     use std::collections::HashSet;

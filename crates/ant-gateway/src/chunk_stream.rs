@@ -82,6 +82,9 @@
 //! newer update of the same SOC) is `BAD_REQUEST`: re-sign it with a
 //! fresh stamp and send it again. Pushes are counted per batch for
 //! `GET /v0/relay`.
+//! A relayed CAC is pushed deep: `OK` waits for a receipt from the chunk's
+//! own neighbourhood, as for upload jobs. Every pushed chunk is then read
+//! back and, if missing, pushed again ([`crate::relay_heal`], #347).
 //!
 //! # Legacy upload-only framing
 //!
@@ -138,6 +141,7 @@ use tracing::debug;
 use crate::error::{json_error, params_error, parse_hex_param, ParamKind, Reason};
 use crate::handle::GatewayHandle;
 use crate::relay::{Admission, RelayPolicy, RelayReject, RelayTicket};
+use crate::relay_heal::{ChunkKind, HealRecord};
 use crate::retrieval::{
     batch_use, bee_push_command, fetch_raw_chunk, parse_cache_header, presigned_stamp_covers,
     BatchUse, RawChunk, CHUNK_PUSH_TIMEOUT, CHUNK_REQUEST_TIMEOUT,
@@ -799,10 +803,31 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
 
     let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
     let soc_address = matches!(kind, Rebuilt::Soc).then_some(address);
+    let heal_record = conn
+        .relay
+        .as_ref()
+        .and_then(|p| p.heal().cloned())
+        .zip(
+            stamp
+                .as_deref()
+                .and_then(|s| <[u8; STAMP_SIZE]>::try_from(s).ok()),
+        )
+        .map(|(heal, stamp)| {
+            let record = HealRecord {
+                kind: match kind {
+                    Rebuilt::Cac => ChunkKind::Cac,
+                    Rebuilt::Soc => ChunkKind::Soc,
+                },
+                address,
+                stamp,
+                data: req.data.clone(),
+            };
+            (heal, record)
+        });
     // A relay pushes what it accepts itself: relaying it on would loop a
     // batch bound to this node's own relay back into it.
     let direct = conn.relay.is_some();
-    let cmd = bee_push_command(
+    let mut cmd = bee_push_command(
         soc_address,
         req.data.clone(),
         batch_id,
@@ -810,6 +835,14 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
         direct,
         ack_tx,
     );
+    if conn.relay.is_some() {
+        // A relayed chunk must reach its neighbourhood, as an upload job's
+        // does: its uploader can't repair a shallow placement, and neither
+        // can a light relay (#347).
+        if let ControlCommand::PushChunk { require_deep, .. } = &mut cmd {
+            *require_deep = true;
+        }
+    }
     if conn.handle.commands.send(cmd).await.is_err() {
         return reply(pb::Status::Error, "chunk write error");
     }
@@ -823,14 +856,17 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
     // lives to see the ack, so on the relay the ack is awaited and the
     // ticket finished in a task of its own: a client that closes the
     // stream mid-push must not make the relay forget the chunk and push
-    // a replay of it again.
+    // a replay of it again. A pushed chunk is queued for the heal's
+    // read-back (#347) there too, so it is checked whether or not its
+    // client stayed.
     let ack = match ticket {
         Some(t) => tokio::spawn(async move {
             let ack = ack_rx.await.ok();
-            t.finish(
-                data_len,
-                matches!(ack, Some(ControlAck::ChunkUploaded { .. })),
-            );
+            let pushed = matches!(ack, Some(ControlAck::ChunkUploaded { .. }));
+            t.finish(data_len, pushed);
+            if let (true, Some((heal, record))) = (pushed, heal_record) {
+                heal.enqueue(record);
+            }
             ack
         })
         .await
@@ -1227,6 +1263,10 @@ mod tests {
         directs: StdMutex<Vec<bool>>,
         /// Answer `PostageList` with a failure instead.
         postage_down: AtomicBool,
+        /// `PushChunk`s that required a deep receipt.
+        deep_pushes: std::sync::atomic::AtomicUsize,
+        /// Addresses `VerifyChunksPresent` was asked about; all present.
+        verified: StdMutex<Vec<[u8; 32]>>,
     }
 
     impl Node {
@@ -1286,9 +1326,13 @@ mod tests {
                 stamp,
                 ack,
                 wire,
+                require_deep,
                 direct,
                 ..
             } => {
+                if require_deep {
+                    node.deep_pushes.fetch_add(1, Ordering::SeqCst);
+                }
                 node.directs.lock().unwrap().push(direct);
                 node.seen
                     .lock()
@@ -1332,6 +1376,16 @@ mod tests {
                     view(BATCH_REJECTED, false),
                 ]));
             }
+            ControlCommand::VerifyChunksPresent { addresses, ack, .. } => {
+                node.verified.lock().unwrap().extend(&addresses);
+                let _ = ack.send(ControlAck::Ok {
+                    message: serde_json::json!({
+                        "checked": addresses.len(),
+                        "missing": [],
+                    })
+                    .to_string(),
+                });
+            }
             other => panic!("unexpected command {other:?}"),
         }
     }
@@ -1343,6 +1397,8 @@ mod tests {
             seen: StdMutex::new(Vec::new()),
             directs: StdMutex::new(Vec::new()),
             postage_down: AtomicBool::new(false),
+            deep_pushes: std::sync::atomic::AtomicUsize::new(0),
+            verified: StdMutex::new(Vec::new()),
         });
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCommand>(64);
         let n = node.clone();
@@ -2530,14 +2586,53 @@ mod tests {
             chunks_per_second: 1000,
             max_chunks_per_day: None,
         };
-        handle.relay = Some(Arc::new(
-            crate::relay::RelayPolicy::load(&path, limits).unwrap(),
-        ));
+        let policy = crate::relay::RelayPolicy::load(&path, limits).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        let heal_dir = dir.with_extension("heal");
+        let heal = crate::relay_heal::RelayHeal::open(
+            &heal_dir,
+            crate::relay_heal::HealTiming {
+                window: Duration::from_millis(50),
+                settle: Duration::from_millis(50),
+                retry: Duration::from_millis(50),
+                tick: Duration::from_millis(20),
+                remember: Duration::from_hours(1),
+                max_wait: Duration::from_mins(10),
+                max_queue_bytes: 1 << 20,
+                max_verdicts: 1 << 16,
+            },
+        )
+        .unwrap();
+        policy.set_heal(heal.clone());
+        tokio::spawn(heal.run(handle.commands.clone()));
+        handle.relay = Some(Arc::new(policy));
         let private = crate::router::build(handle.clone());
         let relay = crate::router::build_relay(handle);
         let base = listen(relay.clone()).await;
         (base, node, private, relay)
+    }
+
+    async fn post_bytes(
+        router: &axum::Router,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (u16, serde_json::Value) {
+        use tower::ServiceExt;
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::post(path)
+                    .header("content-type", "application/octet-stream")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
     }
 
     async fn get_json(router: &axum::Router, path: &str) -> (u16, serde_json::Value) {
@@ -2663,10 +2758,85 @@ mod tests {
         assert_eq!(batch(BATCH_A)["bytesPushed"], wire.len());
         assert_eq!(batch(BATCH_B)["chunksRefused"], 1);
 
-        // Only the two relay routes are served on the relay address.
+        // Only the relay routes are served on the relay address.
         assert_eq!(get_json(&relay, "/v0/relay").await.0, 404);
         assert_eq!(get_json(&relay, "/stamps").await.0, 404);
         assert_eq!(get_json(&relay, "/health").await.0, 200);
+    }
+
+    /// #347: a relayed chunk is pushed deep, read back, and reported
+    /// durable to whoever asks.
+    #[tokio::test]
+    async fn a_relayed_chunk_is_pushed_deep_read_back_and_reported_durable() {
+        let (base, node, private, relay) = serve_relay().await;
+        let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
+        let (addr, wire) = cac(b"relayed and checked");
+        send(
+            &mut ws,
+            &put(&addr, &wire, &owner_stamp(BATCH_A, &addr), &[]),
+        )
+        .await;
+        assert_eq!(put_reply(&mut ws).await.status, Status::Ok as i32);
+        assert_eq!(node.deep_pushes.load(Ordering::SeqCst), 1);
+
+        let unknown = [0x11u8; 32];
+        let body = [addr, unknown].concat();
+        let mut report = serde_json::Value::Null;
+        for _ in 0..200 {
+            let (status, r) = post_bytes(&relay, "/v0/relay/durability", body.clone()).await;
+            assert_eq!(status, 200);
+            report = r;
+            if report["durable"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "checked": 2,
+                "durable": 1,
+                "pending": [],
+                "missing": [],
+                "unknown": [format!("0x{}", hex::encode(unknown))],
+            })
+        );
+        assert_eq!(*node.verified.lock().unwrap(), vec![addr]);
+
+        // Bodies that aren't whole addresses, or too many of them.
+        for bad in [Vec::new(), vec![0u8; 33]] {
+            assert_eq!(post_bytes(&relay, "/v0/relay/durability", bad).await.0, 400);
+        }
+        let too_many = vec![0u8; 32 * (crate::relay_heal::MAX_DURABILITY_QUERY + 1)];
+        assert_eq!(
+            post_bytes(&relay, "/v0/relay/durability", too_many).await.0,
+            413
+        );
+
+        // The read-back is counted for the operator.
+        let (_, usage) = get_json(&private, "/v0/relay").await;
+        let a = usage["batches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["batchId"] == hex::encode(BATCH_A))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (
+                &a["chunksReadBack"],
+                &a["chunksVerified"],
+                &a["chunksRepushed"],
+                &a["chunksLost"]
+            ),
+            (
+                &serde_json::json!(1),
+                &serde_json::json!(1),
+                &serde_json::json!(0),
+                &serde_json::json!(0)
+            )
+        );
+        assert_eq!(usage["heal"]["skipped"], 0);
     }
 
     /// R1-F1: the same owner-signed chunk and stamp replayed over and

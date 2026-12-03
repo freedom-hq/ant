@@ -25,8 +25,8 @@ use crate::fallback::not_implemented;
 use crate::handle::GatewayHandle;
 use crate::retrieval::GATEWAY_MAX_UPLOAD_BYTES;
 use crate::{
-    act, cache, chain, chunk_stream, pins, relay, retrieval, settlements, stamps, status,
-    stewardship, subscribe, tags,
+    act, cache, chain, chunk_stream, pins, relay, relay_heal, retrieval, settlements, stamps,
+    status, stewardship, subscribe, tags,
 };
 
 const SERVER_HEADER: &str = concat!("ant-gateway/", env!("CARGO_PKG_VERSION"));
@@ -337,7 +337,8 @@ pub fn build(handle: GatewayHandle) -> Router {
 }
 
 /// The relay listener's router (issue #346): `/chunks/stream` for
-/// relayed uploads and `/health`, nothing else. The node's wallet,
+/// relayed uploads, `POST /v0/relay/durability` for what became of them
+/// (#347) and `/health`, nothing else. The node's wallet,
 /// chequebook, stamp and pin routes stay on the private API and are never
 /// reachable on the public relay address. There's no `Host` check and no
 /// WebSocket `Origin` check: no route here acts on ambient authority,
@@ -348,6 +349,7 @@ pub fn build_relay(handle: GatewayHandle) -> Router {
     Router::new()
         .route("/health", get(status::health))
         .route("/chunks/stream", get(chunk_stream::relay_chunk_stream))
+        .route("/v0/relay/durability", post(relay_heal::durability_route))
         .fallback(relay::not_on_relay)
         .layer(middleware::from_fn(request_span))
         .layer(middleware::from_fn(nosniff))

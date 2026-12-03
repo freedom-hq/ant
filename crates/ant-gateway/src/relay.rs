@@ -53,15 +53,22 @@
 //! evicting one and reopening its replay. It is in
 //! memory only: after a restart, a stamp still inside the window can be
 //! replayed once more.
+//!
+//! With heal on ([`crate::relay_heal`], #347), every chunk the relay
+//! pushed is read back from the network later and pushed again if it's
+//! missing; `GET /v0/relay` then also counts each batch's read-backs and
+//! re-pushes, which the relay pays for as well.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ant_postage::{verify_stamp_owner, MAX_BUCKET_DEPTH, STAMP_SIZE};
 use serde::{Deserialize, Serialize};
+
+use crate::relay_heal::{HealStatus, HealUsage, RelayHeal};
 
 /// A token bucket holds this many seconds' worth of chunks, so a batch
 /// can burst briefly above its rate.
@@ -295,6 +302,10 @@ pub struct RelayPolicy {
     state: Mutex<RelayState>,
     refused_unlisted: AtomicU64,
     reload_error: Mutex<Option<String>>,
+    /// Verify-and-heal of the relay's pushes (#347), when on.
+    heal: OnceLock<Arc<RelayHeal>>,
+    /// When the counters started (Unix seconds).
+    started_at: u64,
 }
 
 impl RelayPolicy {
@@ -316,7 +327,20 @@ impl RelayPolicy {
             state: Mutex::new(RelayState::default()),
             refused_unlisted: AtomicU64::new(0),
             reload_error: Mutex::new(None),
+            heal: OnceLock::new(),
+            started_at: unix_now(),
         })
+    }
+
+    /// Check every chunk this relay pushes with `heal` ([`crate::relay_heal`]).
+    /// Set once; a second call is ignored.
+    pub fn set_heal(&self, heal: Arc<RelayHeal>) {
+        let _ = self.heal.set(heal);
+    }
+
+    #[must_use]
+    pub fn heal(&self) -> Option<&Arc<RelayHeal>> {
+        self.heal.get()
     }
 
     /// Re-read the allowlist if the file changed. On an error the
@@ -533,6 +557,7 @@ impl RelayPolicy {
         let allow = Arc::clone(&self.allow.read().expect("relay allowlist lock"));
         let state = self.state.lock().expect("relay lock");
         let today = unix_now_ns() / NANOS_PER_DAY;
+        let heal = self.heal.get();
         let mut batches: Vec<RelayBatchStatus> = state
             .batches
             .iter()
@@ -541,10 +566,25 @@ impl RelayPolicy {
                 listed: allow.entries.contains_key(id),
                 chunks_today: if s.day == today { s.today } else { 0 },
                 usage: s.usage,
+                heal: heal.map_or_default(|h| h.usage(id)),
             })
             .collect();
+        // Batches only the heal has touched since start-up: a queue left
+        // from before a restart.
+        for (id, h) in heal.map_or_default(|h| h.batches()) {
+            if !state.batches.contains_key(&id) {
+                batches.push(RelayBatchStatus {
+                    batch_id: hex::encode(id),
+                    listed: allow.entries.contains_key(&id),
+                    chunks_today: 0,
+                    usage: BatchUsage::default(),
+                    heal: h,
+                });
+            }
+        }
         batches.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
         RelayStatus {
+            started_at: self.started_at,
             allowlist: AllowlistStatus {
                 path: self.path.display().to_string(),
                 batches: allow.entries.len(),
@@ -556,6 +596,7 @@ impl RelayPolicy {
                 max_chunks_per_day: self.limits.max_chunks_per_day,
             },
             refused_unlisted: self.refused_unlisted.load(Ordering::Relaxed),
+            heal: heal.map(|h| h.status()),
             remembered: state.memo.len(),
             batches,
         }
@@ -582,10 +623,16 @@ pub(crate) async fn not_on_relay() -> axum::response::Response {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayStatus {
+    /// When the counters below started (Unix seconds): the relay's start.
+    /// They live in memory, so a poller that sees this change knows they
+    /// started again from zero.
+    pub started_at: u64,
     pub allowlist: AllowlistStatus,
     pub limits: LimitsStatus,
     /// Chunks refused because their batch isn't listed.
     pub refused_unlisted: u64,
+    /// The verify-and-heal queue; `null` when heal is off.
+    pub heal: Option<HealStatus>,
     /// Chunks and stamps in the replay memory (at most
     /// [`REPLAY_MEMO_MAX`]).
     pub remembered: usize,
@@ -621,6 +668,9 @@ pub struct RelayBatchStatus {
     pub chunks_today: u64,
     #[serde(flatten)]
     pub usage: BatchUsage,
+    /// Read-backs and re-pushes, which the relay pays for too.
+    #[serde(flatten)]
+    pub heal: HealUsage,
 }
 
 /// The client-facing reason for a stamp `verify_stamp_owner` refused.
@@ -908,6 +958,7 @@ mod tests {
         );
 
         let status = policy.status();
+        assert!(status.started_at > 0 && status.started_at <= unix_now());
         assert_eq!(status.allowlist.batches, 2);
         assert_eq!(status.refused_unlisted, 1);
         let a_status = status

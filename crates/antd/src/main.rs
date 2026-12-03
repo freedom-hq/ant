@@ -179,6 +179,15 @@ struct Opt {
     #[arg(long)]
     relay_max_chunks_per_day: Option<u64>,
 
+    /// Don't verify-and-heal relayed chunks (issue #347). By default the
+    /// relay reads every chunk it pushed back from the network, pushes the
+    /// missing ones again with their own stamps, and answers
+    /// `POST /v0/relay/durability`; the queue lives in
+    /// `<data-dir>/relay-heal`. The read-backs roughly double the relay's
+    /// bandwidth.
+    #[arg(long, requires = "relay_addr")]
+    no_relay_heal: bool,
+
     /// Externally reachable multiaddrs to advertise via libp2p-identify.
     /// Bee bootnodes stall our handshake by 10 s when their peerstore lacks a
     /// publicly-routable multiaddr for us, so operators behind NAT should
@@ -899,6 +908,14 @@ async fn main() -> Result<()> {
                 max_chunks_per_day: opt.relay_max_chunks_per_day,
             };
             let policy = ant_gateway::RelayPolicy::load(path, limits).context("relay mode")?;
+            if !opt.no_relay_heal {
+                let heal = ant_gateway::RelayHeal::open(
+                    data_dir.join("relay-heal"),
+                    ant_gateway::HealTiming::default(),
+                )
+                .context("relay heal")?;
+                policy.set_heal(heal);
+            }
             Some(Arc::new(policy))
         }
         None => None,
@@ -935,12 +952,16 @@ async fn main() -> Result<()> {
             relay: relay_policy.clone(),
         };
         let relay = relay_policy.zip(opt.relay_addr);
+        let heal_commands = cmd_tx.clone();
         // The relay listener runs in the gateway task, so a relay that
         // can't bind stops the daemon the way the API does.
         Some(tokio::spawn(async move {
             match relay {
                 None => Gateway::serve(handle, api_addr).await,
                 Some((policy, relay_addr)) => {
+                    if let Some(heal) = policy.heal().cloned() {
+                        tokio::spawn(heal.run(heal_commands));
+                    }
                     tokio::spawn(policy.watch(RELAY_ALLOWLIST_RELOAD));
                     tokio::try_join!(
                         Gateway::serve(handle.clone(), api_addr),

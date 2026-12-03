@@ -333,10 +333,11 @@ pub enum ControlCommand {
         ack_when_stored: bool,
         /// Push from this node even if the stamp's batch is bound to a
         /// relay (relay upload mode, issue #345). Set by the relay
-        /// listener's `/chunks/stream` for the chunks it takes in: relaying
-        /// those again would send a batch bound to this node's own relay
-        /// (or to a relay that relays back here) round in a loop until the
-        /// reply timeouts fire. `false` for every other caller.
+        /// listener's `/chunks/stream` for the chunks it takes in, and by
+        /// the relay heal when it pushes them again (#347): relaying those
+        /// would send a batch bound to this node's own relay (or to a
+        /// relay that relays back here) round in a loop until the reply
+        /// timeouts fire. `false` for every other caller.
         direct: bool,
         ack: oneshot::Sender<ControlAck>,
     },
@@ -617,9 +618,12 @@ pub enum ControlCommand {
     /// The ack is a [`ControlAck::Ok`] whose `message` is a JSON
     /// document `{reference, retrievable, total_chunks, leaf_chunks,
     /// intermediate_chunks, checked_chunks, retrievable_chunks,
-    /// sampled_leaves, sources, error?}`. `retrievable` is true iff the
-    /// data root and every interior node were fetched and every checked
-    /// leaf returned from at least one peer; `sources` is the minimum
+    /// sampled_leaves, shallow_leaves, unconfirmed_leaves, sources,
+    /// error?}`. `retrievable` is true iff the data root and every interior
+    /// node were fetched and every checked leaf returned from at least one
+    /// peer — a leaf whose routed read-back was starved by our own
+    /// accounting (`unconfirmed_leaves`) never returned, so it withholds
+    /// `retrievable` without being counted gone; `sources` is the minimum
     /// distinct-route count observed across the probed subset (a
     /// replication floor). `samples == 0` means a full check; `probes == 0`
     /// falls back to a sensible default.
@@ -642,10 +646,22 @@ pub enum ControlCommand {
         ack: oneshot::Sender<ControlAck>,
     },
     /// Read-back presence check for a specific set of chunk addresses.
-    /// Backs the upload self-heal loop. The ack is a [`ControlAck::Ok`]
-    /// whose `message` is JSON `{"checked":N,"missing":["0x..",...]}`
-    /// listing the addresses that didn't come back. Callers batch the
-    /// address list to keep each ack bounded.
+    /// Backs the upload self-heal loop and the relay's heal. The ack is a
+    /// [`ControlAck::Ok`] whose `message` is JSON
+    /// `{"checked":N,"missing":["0x..",...],"unchecked":["0x..",...],
+    /// "unconfirmed":["0x..",...]}`: `missing` lists the addresses that
+    /// didn't come back, `unchecked` (deep check only, else empty) those
+    /// nobody could be asked about because every one of their closest
+    /// peers was skipped by our own accounting's admission control, and
+    /// `unconfirmed` those whose routed fetch (the any-route check, or a
+    /// deep check's confirmation of a probe miss when `include_shallow`
+    /// is `false`) gave up with its pool overdraft-starved, so the route
+    /// never asked the peers it skipped. An unconfirmed chunk is not in
+    /// `missing`; the upload heal re-pushes it anyway, the relay's heal
+    /// treats it as unchecked. An unchecked chunk is in neither
+    /// list's verdict: it isn't missing, but it wasn't seen either, so a
+    /// caller that reports durability must ask again rather than count it
+    /// present. Callers batch the address list to keep each ack bounded.
     ///
     /// `probes` selects the presence test:
     /// * `0` — *any-route* fetch (cache-free, the same robust
