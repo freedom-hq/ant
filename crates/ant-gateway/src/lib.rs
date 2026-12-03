@@ -1,22 +1,39 @@
 //! Bee-shaped HTTP gateway in front of `antd`.
 //!
-//! `ant-gateway` is the smallest cut of a bee-compatible HTTP surface
-//! that lets unmodified bee consumers (`bee-js`, `curl`, browser proxies)
-//! drive read-only browsing of Swarm mainnet content against `antd`.
-//! See [`PLAN.md`] Appendix C (compatibility contract) and Appendix D
-//! (Tier-A checklist) for the full scope.
+//! `ant-gateway` is a bee-compatible HTTP surface that lets unmodified
+//! bee consumers (`bee-js`, `curl`, browser proxies) browse and upload
+//! Swarm mainnet content against `antd`. It started as the Tier-A read
+//! path of [`PLAN.md`] Appendix C (compatibility contract) and Appendix D
+//! (Tier-A checklist); the crate README's "Bee-API drop-in status"
+//! table gives the status of each endpoint added since.
 //!
 //! # Surface
 //!
 //! - Status: `/health`, `/readiness`, `/node`, `/addresses`, `/peers`,
 //!   `/topology`.
 //! - Retrieval: `/bytes/{addr}`, `/chunks/{addr}`, `/bzz/{addr}`,
-//!   `/bzz/{addr}/{path}`.
-//! - Stubs: `/wallet`, `/stamps`, `/chequebook/address`,
-//!   `/chequebook/balance` — bee-shaped zero-balances so `bee-js` UIs
-//!   degrade cleanly.
+//!   `/bzz/{addr}/{path}`, plus the read side of `/soc` and `/feeds`.
+//! - Uploads: `POST /chunks`, `POST /bytes`, `POST /bzz`, `POST /soc`,
+//!   `POST /feeds`, and `POST /envelope` (stamp issuance for a chunk
+//!   uploaded elsewhere).
+//! - Node-side bookkeeping, read and write: `/tags` (list / create /
+//!   get / patch / delete), `/pins` (list / check / get / pin / unpin),
+//!   `/stewardship` (retrievability check, re-upload, per-batch stamp
+//!   coverage) and `/grantee` (create / get / patch).
+//! - Chain: `/wallet` and `/chequebook/{address,balance}` serve real
+//!   values read from Gnosis through antd's `--gnosis-rpc-url` when set,
+//!   else through its read-only fallback (`--gnosis-logs-rpc-url`, the
+//!   public Gnosis endpoint by default), so they work with no RPC
+//!   configured. `/stamps` lists
+//!   the batches this node has registered, with each batch's chain data
+//!   (balance, TTL) added from the same reader. On-chain writes (stamp
+//!   buy / top-up / dilute, chequebook deposit / withdraw) need an
+//!   explicit RPC endpoint and a wallet key and answer `501` without
+//!   them.
+//! - Accounting: `/balances`, `/settlements`, `/consumed`.
+//! - Messaging: `/pss/send`, `/pss/subscribe`, `/gsoc/subscribe`.
 //! - Catch-all `501 {code:501, message:"not implemented in ant"}` for
-//!   anything else.
+//!   any path without a route.
 //!
 //! All response bodies follow bee's `jsonhttp` shape: success bodies
 //! use the bee field names verbatim, errors are `{code, message}`. The
