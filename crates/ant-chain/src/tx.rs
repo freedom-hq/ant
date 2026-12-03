@@ -43,22 +43,30 @@ pub const GNOSIS_CHAIN_ID: u64 = 100;
 /// burning unnecessary xDAI.
 pub const DEFAULT_GAS_PRICE_WEI: u64 = 2_000_000_000;
 
-/// Conservative gas-limit defaults per workflow, sized off live
-/// `eth_estimateGas` against the deployed Gnosis `PostageStamp`
-/// (`0x45a1502382541Cd610CC9068e88727426b696293`):
-///
-/// - `topUp`: ~370 k → 600 k cap
-/// - `increaseDepth`: ~530 k → 800 k cap
-/// - `createBatch`: bee uses 600 k → 800 k cap
-/// - `approve` on the BZZ ERC-20: ~50 k → 100 k cap
-///
-/// Each cap is ~1.5× the real cost so a busier-than-typical block
-/// (which can spike storage write costs by ~10 %) still fits under
-/// the limit.
+/// `approve` on the BZZ ERC-20: ~50 k gas, capped at 100 k.
 pub const ERC20_APPROVE_GAS: u64 = 100_000;
-pub const POSTAGE_CREATE_BATCH_GAS: u64 = 800_000;
-pub const POSTAGE_TOP_UP_GAS: u64 = 600_000;
-pub const POSTAGE_INCREASE_DEPTH_GAS: u64 = 800_000;
+/// Gas limit of `PostageStamp.createBatch`, and of `topUp` and
+/// `increaseDepth` below: bee's floor for the same three writes
+/// (`transaction.DefaultGasLimit`, bee `ea7b459d`).
+///
+/// Their cost is set by the contract's state, not by the caller. Each
+/// one moves its batch in the contract's ordered batch tree
+/// (`tree.remove` / `tree.insert`), whose writes depend on the tree's
+/// size and shape, that is on how many batches are live; `createBatch`
+/// and `increaseDepth` also sweep every batch that expired since the
+/// last sweep (`expireLimited`). `topUp` took ~370 k when these limits
+/// were first set, and 633,661 when issue #85 measured it on Gnosis,
+/// past the 600 k it was then sent with. Bee keeps this floor under its
+/// own estimate too, which can come up 200 k short one block later.
+///
+/// A limit only caps a transaction: a mined one pays for the gas it
+/// used, except one that runs out, which pays for all of it.
+pub const POSTAGE_CREATE_BATCH_GAS: u64 = 1_000_000;
+/// Gas limit of `PostageStamp.topUp`; see [`POSTAGE_CREATE_BATCH_GAS`].
+pub const POSTAGE_TOP_UP_GAS: u64 = 1_000_000;
+/// Gas limit of `PostageStamp.increaseDepth`; see
+/// [`POSTAGE_CREATE_BATCH_GAS`].
+pub const POSTAGE_INCREASE_DEPTH_GAS: u64 = 1_000_000;
 /// `Chequebook.cashChequeBeneficiary` gas limit — bee uses ~115k in
 /// production; we round up to 200k so a cold paidOut slot or a
 /// 0-balance fail still has runway.
@@ -184,8 +192,22 @@ pub enum TxError {
     Crypto(#[from] ant_crypto::CryptoError),
     #[error("rlp: {0}")]
     Rlp(String),
-    #[error("transaction reverted: {receipt_status}")]
-    Reverted { receipt_status: String },
+    /// Mined, and failed: its receipt's status isn't `0x1`, so nothing
+    /// the transaction would have done happened. It ran out of gas when
+    /// it used all of its gas limit (a revert hands back the gas it
+    /// didn't use; bee draws the same line), and the message then says
+    /// so instead of reading like a revert on the contract's checks
+    /// (issue #85).
+    #[error("{}", reverted_message(receipt_status, *gas_used, *gas_limit))]
+    Reverted {
+        /// The receipt's `status` (`0x0`, or empty when it had none).
+        receipt_status: String,
+        /// The receipt's `gasUsed`, when it carried one.
+        gas_used: Option<u64>,
+        /// The gas limit the transaction was signed with: set for one
+        /// sent through `Wallet`, `None` from a bare receipt wait.
+        gas_limit: Option<u64>,
+    },
     /// No receipt for a transaction that was sent, within the wait. "Sent"
     /// includes a send the RPC never answered (timed out, dropped): it
     /// may have reached a node all the same. It may still be mined: not a
@@ -219,6 +241,17 @@ pub enum TxError {
         sent: String,
         answered: String,
     },
+}
+
+/// [`TxError::Reverted`]'s message: out of gas when the receipt shows
+/// the whole gas limit used, a plain revert otherwise.
+fn reverted_message(status: &str, gas_used: Option<u64>, gas_limit: Option<u64>) -> String {
+    match (gas_used, gas_limit) {
+        (Some(used), Some(limit)) if used >= limit => format!(
+            "transaction ran out of gas: used all of its {limit} gas limit (receipt status {status})"
+        ),
+        _ => format!("transaction reverted: {status}"),
+    }
 }
 
 /// Parameters that fully describe an EIP-155 legacy transaction.
@@ -778,6 +811,12 @@ fn receipt_for(tx_hash: &[u8; 32], receipt: &serde_json::Value) -> Result<TxRece
     if status != "0x1" {
         return Err(TxError::Reverted {
             receipt_status: status.to_string(),
+            gas_used: receipt
+                .get("gasUsed")
+                .and_then(|g| g.as_str())
+                .and_then(parse_hex_u64),
+            // A receipt doesn't carry it; `Wallet`'s send fills it in.
+            gas_limit: None,
         });
     }
     let logs = receipt.get("logs").and_then(|l| l.as_array()).map_or_else(
@@ -1182,7 +1221,23 @@ impl Wallet {
             ),
             Err(e) => return Err(e.into()),
         }
-        client.wait_for_receipt(&tx_hash, self.default_wait).await
+        client
+            .wait_for_receipt(&tx_hash, self.default_wait)
+            .await
+            .map_err(|e| match e {
+                // Only the sender knows the limit the receipt's
+                // `gasUsed` is measured against (issue #85).
+                TxError::Reverted {
+                    receipt_status,
+                    gas_used,
+                    ..
+                } => TxError::Reverted {
+                    receipt_status,
+                    gas_used,
+                    gas_limit: Some(gas_limit),
+                },
+                e => e,
+            })
     }
 
     /// Ensure the `BzzSwapHelper` is deployed and return its (constant,
@@ -2446,5 +2501,198 @@ mod receipt_wait_tests {
             started.elapsed()
         );
         assert_eq!(stub.polls.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// Gas limits of the `PostageStamp` writes, and how a failed receipt
+/// reads (issue #85): against a scripted chain that charges gas by
+/// call, the way the deployed contracts do.
+#[cfg(all(test, feature = "chain-rpc"))]
+mod gas_limit_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    /// Decides a mined transaction from its selector and gas limit:
+    /// whether it succeeded, and the gas it used.
+    type Verdict = dyn Fn([u8; 4], u64) -> (bool, u64) + Send + Sync;
+
+    /// A chain whose every mined transaction is judged by `verdict`. The
+    /// selector and gas limit of each transaction ant signed are kept,
+    /// in sending order.
+    struct GasChain {
+        verdict: Box<Verdict>,
+        mined: Mutex<u64>,
+        sent: Mutex<HashMap<String, ([u8; 4], u64)>>,
+        limits: Mutex<Vec<([u8; 4], u64)>>,
+    }
+
+    impl GasChain {
+        fn new(verdict: impl Fn([u8; 4], u64) -> (bool, u64) + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                verdict: Box::new(verdict),
+                mined: Mutex::new(0),
+                sent: Mutex::new(HashMap::new()),
+                limits: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// A client that only this chain answers (the URL is unroutable).
+        fn client(self: &Arc<Self>) -> ChainClient {
+            ChainClient::new("http://127.0.0.1:1").with_transport(Some(self.clone()))
+        }
+    }
+
+    impl crate::ChainTransport for GasChain {
+        fn serve(&self, request_json: &str) -> Option<String> {
+            let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
+            let method = req["method"].as_str().unwrap();
+            let result = match method {
+                "eth_getTransactionCount" => json!(format!("0x{:x}", *self.mined.lock().unwrap())),
+                "eth_sendRawTransaction" => {
+                    let raw = hex::decode(&req["params"][0].as_str().unwrap()[2..]).unwrap();
+                    let tx = rlp::Rlp::new(&raw);
+                    let gas_limit: u64 = tx.at(2).unwrap().as_val().unwrap();
+                    let data = tx.at(5).unwrap().data().unwrap();
+                    let selector: [u8; 4] = data[..4].try_into().unwrap();
+                    let hash = format!("0x{}", hex::encode(keccak256(&raw)));
+                    self.limits.lock().unwrap().push((selector, gas_limit));
+                    self.sent
+                        .lock()
+                        .unwrap()
+                        .insert(hash.clone(), (selector, gas_limit));
+                    json!(hash)
+                }
+                // A write sends nothing else: the receipt poll is the rest.
+                _ => {
+                    assert_eq!(method, "eth_getTransactionReceipt", "unscripted method");
+                    let hash = req["params"][0].as_str().unwrap();
+                    let (selector, gas_limit) = self.sent.lock().unwrap()[hash];
+                    let (ok, gas_used) = (self.verdict)(selector, gas_limit);
+                    *self.mined.lock().unwrap() += 1;
+                    json!({
+                        "transactionHash": hash,
+                        "status": if ok { "0x1" } else { "0x0" },
+                        "gasUsed": format!("0x{gas_used:x}"),
+                        "blockNumber": "0x1",
+                        "logs": [],
+                    })
+                }
+            };
+            Some(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string())
+        }
+    }
+
+    /// Every call needs `gas`: a transaction given less runs out of gas,
+    /// using all of its limit, as the EVM charges it.
+    fn needs(gas: u64) -> impl Fn([u8; 4], u64) -> (bool, u64) + Send + Sync + 'static {
+        move |_, limit| {
+            if limit >= gas {
+                (true, gas)
+            } else {
+                (false, limit)
+            }
+        }
+    }
+
+    const POSTAGE: [u8; 20] = [0x45; 20];
+    const BATCH: [u8; 32] = [0xab; 32];
+
+    /// Issue #85: `PostageStamp.topUp` needed 633,661 gas on Gnosis
+    /// (`eth_estimateGas` at the parent block of the failed top-ups), and
+    /// ant signed it with 600,000, so it ran out of gas, twice. A top-up
+    /// that needs that much confirms.
+    #[tokio::test]
+    async fn a_top_up_needing_633661_gas_confirms() {
+        let chain = GasChain::new(needs(633_661));
+        let wallet = Wallet::new([0x85; 32], GNOSIS_CHAIN_ID).unwrap();
+        let topped_up = wallet
+            .top_up(
+                &chain.client(),
+                &POSTAGE,
+                &BATCH,
+                U256::from(53_125_632_001u64),
+            )
+            .await;
+        assert!(topped_up.is_ok(), "{}", topped_up.unwrap_err());
+    }
+
+    /// Bee sends every `PostageStamp` write with at least 1,000,000 gas
+    /// (`transaction.DefaultGasLimit`, bee `ea7b459d`): their cost moves
+    /// with the contract's batch tree and its expired-batch sweep, and an
+    /// estimate can be 200 k short one block later. ant's three postage
+    /// writes carry at least as much.
+    #[tokio::test]
+    async fn postage_writes_carry_bees_gas_floor() {
+        let chain = GasChain::new(needs(21_000));
+        let client = chain.client();
+        let wallet = Wallet::new([0x86; 32], GNOSIS_CHAIN_ID).unwrap();
+        let owner = *wallet.address();
+        wallet
+            .create_batch(
+                &client,
+                &POSTAGE,
+                &owner,
+                U256::one(),
+                20,
+                16,
+                &[1; 32],
+                false,
+            )
+            .await
+            .unwrap();
+        wallet
+            .top_up(&client, &POSTAGE, &BATCH, U256::one())
+            .await
+            .unwrap();
+        wallet
+            .increase_depth(&client, &POSTAGE, &BATCH, 21)
+            .await
+            .unwrap();
+        let limits = chain.limits.lock().unwrap().clone();
+        assert_eq!(limits.len(), 3);
+        for (selector, limit) in limits {
+            assert!(
+                limit >= 1_000_000,
+                "0x{} was signed with {limit} gas",
+                hex::encode(selector)
+            );
+        }
+    }
+
+    /// A transaction that used every unit of its gas limit ran out of
+    /// gas, and its error says so with the limit. #85 read 600,000 used
+    /// of 600,000 as `transaction reverted: 0x0`, the same text as a
+    /// revert on the contract's checks. It is still a
+    /// [`TxError::Reverted`]: mined, failed, nothing moved.
+    #[tokio::test]
+    async fn an_out_of_gas_write_says_out_of_gas() {
+        let chain = GasChain::new(needs(5_000_000));
+        let wallet = Wallet::new([0x87; 32], GNOSIS_CHAIN_ID).unwrap();
+        let err = wallet
+            .top_up(&chain.client(), &POSTAGE, &BATCH, U256::one())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "transaction ran out of gas: used all of its {POSTAGE_TOP_UP_GAS} gas limit \
+                 (receipt status 0x0)"
+            )
+        );
+        assert!(matches!(err, TxError::Reverted { .. }), "{err:?}");
+    }
+
+    /// A transaction the contract's checks revert hands back the gas it
+    /// didn't use: a revert, not out of gas.
+    #[tokio::test]
+    async fn a_revert_with_gas_left_is_not_out_of_gas() {
+        let chain = GasChain::new(|_, _| (false, 30_000));
+        let wallet = Wallet::new([0x88; 32], GNOSIS_CHAIN_ID).unwrap();
+        let err = wallet
+            .top_up(&chain.client(), &POSTAGE, &BATCH, U256::one())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "transaction reverted: 0x0");
     }
 }
