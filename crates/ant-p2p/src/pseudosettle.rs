@@ -631,8 +631,10 @@ fn pick_refreshes(
 /// `RoutingFetcher`'s retrieval hands losing hedges *and* requests still
 /// in flight when its caller drops the fetch (an outer timeout, a client
 /// gone) to its loser drain (`InFlight` in `ant-retrieval`'s
-/// `fetcher.rs`); the verify leaf probe waits out a timed-out request
-/// (`probe_draining_late_delivery` in `behaviour.rs`); and pushsync
+/// `fetcher.rs`); the verify leaf probe waits out a timed-out request,
+/// and hands one still open when the verify is cancelled or its read-back
+/// abandoned to a detached task (`probe_draining_late_delivery`,
+/// `PendingProbe` in `behaviour.rs`); and pushsync
 /// (`RoutingFetcher::push_stamped_chunk`) debits every receipt it reads,
 /// shallow ones included, and hands pushes still in flight when it
 /// returns or is dropped to a drain that debits late receipts

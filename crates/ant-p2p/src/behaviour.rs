@@ -8465,6 +8465,15 @@ async fn probe_leaf_sources(
 /// `RETRIEVE_TIMEOUT` of having been sent. `cancel` is polled every
 /// [`PROBE_CANCEL_POLL`].
 ///
+/// The same hand-off happens when the probe itself is dropped with its
+/// request still open: `VerifyChunksPresent` runs under
+/// [`answer_unless_abandoned`], which drops the whole read-back (and so
+/// every probe in it) once its caller gives up, with no cancel flag set.
+/// A request already sent then still finishes in a detached task and
+/// records its debit ([`PendingProbe`]'s `Drop`), the way the routed
+/// fetcher's `InFlight` drop hands its requests to `spawn_drain_losers`
+/// (R1-F1 of the 1203-0004 round on PR #355).
+///
 /// Returns whether `fetch` delivered within `timeout`. `on_delivered`
 /// runs at most once, on an in-time or late delivery, never on a failure.
 async fn probe_draining_late_delivery<F, D>(
@@ -8477,40 +8486,100 @@ where
     F: std::future::Future<Output = bool> + Send + 'static,
     D: FnOnce() + Send + 'static,
 {
-    let mut fetch = Box::pin(fetch);
-    match tokio::time::timeout(timeout, &mut fetch).await {
-        Ok(true) => {
-            on_delivered();
-            true
-        }
-        Ok(false) => false,
-        Err(_) => {
-            let cancelled = async {
-                loop {
-                    if cancel
-                        .as_ref()
-                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                    {
-                        return;
-                    }
-                    tokio::time::sleep(PROBE_CANCEL_POLL).await;
-                }
-            };
-            tokio::select! {
-                delivered = &mut fetch => {
-                    if delivered {
-                        on_delivered();
-                    }
-                }
-                () = cancelled => {
-                    tokio::spawn(async move {
-                        if fetch.await {
-                            on_delivered();
-                        }
-                    });
-                }
+    let mut pending = PendingProbe {
+        fetch: Some(Box::pin(fetch)),
+        on_delivered: Some(on_delivered),
+        sent: false,
+    };
+    if let Ok(delivered) = tokio::time::timeout(timeout, pending.poll_fetch()).await {
+        pending.settle(delivered);
+        return delivered;
+    }
+    let cancelled = async {
+        loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return;
             }
-            false
+            tokio::time::sleep(PROBE_CANCEL_POLL).await;
+        }
+    };
+    tokio::select! {
+        delivered = pending.poll_fetch() => pending.settle(delivered),
+        // Dropping `pending` hands the open request off.
+        () = cancelled => {}
+    }
+    false
+}
+
+/// A probe's request and its debit hook. Dropped while the request is
+/// still open (a cancelled verify, or an abandoned read-back dropping the
+/// probe's future outright), it hands the request to a detached task
+/// that reads it to the end and runs `on_delivered` on a delivery, so a
+/// debit bee already applied still reaches the accounting mirror. The
+/// task ends within `retrieve_chunk`'s `RETRIEVE_TIMEOUT` of the send.
+struct PendingProbe<F, D>
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+    D: FnOnce() + Send + 'static,
+{
+    /// `None` once the request has ended (or been handed off).
+    fetch: Option<std::pin::Pin<Box<F>>>,
+    on_delivered: Option<D>,
+    /// Whether `fetch` has been polled, i.e. may have put a request on
+    /// the wire. A request never sent costs nothing, and is not sent on
+    /// drop either.
+    sent: bool,
+}
+
+impl<F, D> PendingProbe<F, D>
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+    D: FnOnce() + Send + 'static,
+{
+    /// Drive the request; resolves when it ends. Cancel-safe: dropping
+    /// this future leaves the request in `self`.
+    fn poll_fetch(&mut self) -> impl std::future::Future<Output = bool> + '_ {
+        std::future::poll_fn(move |cx| {
+            self.sent = true;
+            let fetch = self.fetch.as_mut().expect("probe request already ended");
+            std::future::Future::poll(fetch.as_mut(), cx)
+        })
+    }
+
+    /// The request ended: record its debit on a delivery.
+    fn settle(&mut self, delivered: bool) {
+        self.fetch = None;
+        if delivered {
+            if let Some(on_delivered) = self.on_delivered.take() {
+                on_delivered();
+            }
+        }
+    }
+}
+
+impl<F, D> Drop for PendingProbe<F, D>
+where
+    F: std::future::Future<Output = bool> + Send + 'static,
+    D: FnOnce() + Send + 'static,
+{
+    fn drop(&mut self) {
+        if !self.sent {
+            return;
+        }
+        let (Some(fetch), Some(on_delivered)) = (self.fetch.take(), self.on_delivered.take())
+        else {
+            return;
+        };
+        // No runtime (process shutting down): nothing left to settle with.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if fetch.await {
+                    on_delivered();
+                }
+            });
         }
     }
 }
@@ -8540,7 +8609,10 @@ struct RoutedPresence {
 /// heal's and the upload heal's) or on an aborted upload heal. Left to
 /// run, an abandoned read-back would go on paying for probes whose answer
 /// nobody reads, and hold `verify_gate` against the caller's next try
-/// (R6-M1 on PR #355).
+/// (R6-M1 on PR #355). Requests it already sent are not lost with it: the
+/// routed fetcher's `InFlight` and each neighbourhood probe's
+/// [`PendingProbe`] hand theirs to a detached task on drop, so a debit bee
+/// already applied still reaches the accounting mirror.
 async fn answer_unless_abandoned(
     mut ack: oneshot::Sender<ControlAck>,
     work: impl std::future::Future<Output = ControlAck>,
@@ -11942,6 +12014,79 @@ mod tests {
             Some((1_000, 0)),
             "the detached request's debit must still land in the mirror",
         );
+    }
+
+    /// R1-F1 (1203-0004 round) on PR #355: a read-back its caller abandons
+    /// is dropped whole by `answer_unless_abandoned`, with no cancel flag
+    /// set. A probe request still open then, before its answer timeout or
+    /// while waiting out a late delivery, must still finish detached and
+    /// record its debit in the mirror.
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_read_back_still_records_probe_debits() {
+        use ant_retrieval::accounting::Accounting;
+        use std::time::Duration;
+        // Caller gives up before the 15 s answer timeout, and after it.
+        for abandon_at in [5u64, 16] {
+            let acc = Arc::new(Accounting::new());
+            let peer = pid();
+            let guard = acc.try_reserve(peer, 1_000).expect("reserve");
+            let fetch = async {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                true
+            };
+            let (ack, rx) = oneshot::channel();
+            let task = tokio::spawn(answer_unless_abandoned(ack, async move {
+                let _ =
+                    probe_draining_late_delivery(fetch, Duration::from_secs(15), None, move || {
+                        guard.apply();
+                    })
+                    .await;
+                ControlAck::Ok {
+                    message: String::new(),
+                }
+            }));
+            tokio::time::sleep(Duration::from_secs(abandon_at)).await;
+            drop(rx);
+            task.await.unwrap();
+            assert_eq!(
+                acc.debug_snapshot(&peer),
+                Some((0, 1_000)),
+                "still in flight"
+            );
+            tokio::time::sleep(Duration::from_secs(21 - abandon_at)).await;
+            assert_eq!(
+                acc.debug_snapshot(&peer),
+                Some((1_000, 0)),
+                "abandoned at {abandon_at}s: the delivered probe's debit must land in the mirror",
+            );
+        }
+    }
+
+    /// A probe dropped before its request was ever polled sends nothing,
+    /// so nothing is handed off and the reservation is just released.
+    #[tokio::test(start_paused = true)]
+    async fn unpolled_probe_drop_sends_nothing() {
+        use ant_retrieval::accounting::Accounting;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let acc = Arc::new(Accounting::new());
+        let peer = pid();
+        let guard = acc.try_reserve(peer, 1_000).expect("reserve");
+        let polled = Arc::new(AtomicBool::new(false));
+        let p = polled.clone();
+        let probe = probe_draining_late_delivery(
+            async move {
+                p.store(true, Ordering::SeqCst);
+                true
+            },
+            Duration::from_secs(10),
+            None,
+            move || guard.apply(),
+        );
+        drop(probe);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(!polled.load(Ordering::SeqCst));
+        assert_eq!(acc.debug_snapshot(&peer), Some((0, 0)));
     }
 
     #[tokio::test(start_paused = true)]
