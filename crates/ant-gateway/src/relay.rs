@@ -15,6 +15,14 @@
 //! `chunksPerSecond` and `maxChunksPerDay` are optional and override the
 //! relay-wide defaults. The file is re-read when it changes, without a
 //! restart; a file that doesn't parse leaves the previous list in force.
+//! A batch the file gains is usually one bought moments ago, which the
+//! storers refuse as "not found on-chain" until they have synced its
+//! creation block (bee's confirmation window, about 70 s, then 30 s of
+//! grace). The relay's pushes for it wait that window out from the
+//! reload, as a node's own pushes do after it buys a batch, instead of
+//! failing (issue #359). They wait out any failure in it, not only a
+//! stamp rejection: while some storers know the batch and others don't,
+//! a walk can also end in exhausted peers or a shallow receipt.
 //!
 //! Every pre-signed stamp is checked the way bee's `Stamp.Valid` checks
 //! one, against the listed owner, depth and bucket depth: the signature
@@ -65,8 +73,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ant_control::{ControlAck, ControlCommand};
 use ant_postage::{verify_stamp_owner, MAX_BUCKET_DEPTH, STAMP_SIZE};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::relay_heal::{HealStatus, HealUsage, RelayHeal};
 
@@ -343,21 +353,31 @@ impl RelayPolicy {
         self.heal.get()
     }
 
-    /// Re-read the allowlist if the file changed. On an error the
-    /// previous list stays in force and the error is reported in
-    /// [`RelayPolicy::status`].
-    pub fn reload_if_changed(&self) -> Result<bool, RelayError> {
+    /// Re-read the allowlist if the file changed: `None` if it didn't,
+    /// otherwise the batches the new list has and the previous one
+    /// didn't. On an error the previous list stays in force and the error
+    /// is reported in [`RelayPolicy::status`].
+    pub fn reload_if_changed(&self) -> Result<Option<Vec<[u8; 32]>>, RelayError> {
         let current = self.allow.read().expect("relay allowlist lock").stamp;
         if file_stamp(&self.path).ok() == current && current.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         match read_allowlist(&self.path) {
             Ok(list) => {
                 let n = list.entries.len();
-                *self.allow.write().expect("relay allowlist lock") = Arc::new(list);
+                let mut allow = self.allow.write().expect("relay allowlist lock");
+                let mut added: Vec<[u8; 32]> = list
+                    .entries
+                    .keys()
+                    .filter(|id| !allow.entries.contains_key(*id))
+                    .copied()
+                    .collect();
+                added.sort_unstable();
+                *allow = Arc::new(list);
+                drop(allow);
                 *self.reload_error.lock().expect("relay lock") = None;
-                tracing::info!(target: "ant_gateway", batches = n, "relay allowlist reloaded");
-                Ok(true)
+                tracing::info!(target: "ant_gateway", batches = n, added = added.len(), "relay allowlist reloaded");
+                Ok(Some(added))
             }
             Err(e) => {
                 *self.reload_error.lock().expect("relay lock") = Some(e.to_string());
@@ -367,13 +387,30 @@ impl RelayPolicy {
     }
 
     /// Re-read the allowlist every `every` until the process ends.
-    pub async fn watch(self: Arc<Self>, every: Duration) {
+    ///
+    /// A batch the list gains is usually one its operator bought moments
+    /// ago, which the storers don't know yet: they refuse its stamps as
+    /// "not found on-chain" for bee's confirmation window, about 70 s
+    /// after its creation block (issue #359). Each one is sent to the
+    /// node on `commands` as [`ControlCommand::NoteFreshBatch`], so the
+    /// node's pushes wait that window out, as for a batch it bought
+    /// itself, instead of failing. The window runs from the reload,
+    /// which follows the buy, so it never ends early. Batches listed
+    /// when the relay starts aren't sent.
+    pub async fn watch(self: Arc<Self>, every: Duration, commands: mpsc::Sender<ControlCommand>) {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if let Err(e) = self.reload_if_changed() {
-                tracing::warn!(target: "ant_gateway", error = %e, "relay allowlist not reloaded; keeping the previous list");
+            match self.reload_if_changed() {
+                Ok(added) => {
+                    for batch_id in added.unwrap_or_default() {
+                        note_fresh_batch(&commands, batch_id).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "ant_gateway", error = %e, "relay allowlist not reloaded; keeping the previous list");
+                }
             }
         }
     }
@@ -701,6 +738,21 @@ struct EntryFile {
     bucket_depth: u8,
     chunks_per_second: Option<u32>,
     max_chunks_per_day: Option<u64>,
+}
+
+/// Tell the node a newly listed batch may not have reached the storers
+/// yet ([`RelayPolicy::watch`]). Best-effort: without it, a push the
+/// storers refuse fails and its client retries it.
+async fn note_fresh_batch(commands: &mpsc::Sender<ControlCommand>, batch_id: [u8; 32]) {
+    let (ack, answer) = oneshot::channel();
+    let cmd = ControlCommand::NoteFreshBatch { batch_id, ack };
+    let noted =
+        commands.send(cmd).await.is_ok() && matches!(answer.await, Ok(ControlAck::Ok { .. }));
+    if noted {
+        tracing::info!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: new batch; pushes wait for the storers to learn it");
+    } else {
+        tracing::warn!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: the node didn't take the new batch; its first pushes may fail until the storers learn it");
+    }
 }
 
 fn read_allowlist(path: &Path) -> Result<Allowlist, RelayError> {
@@ -1042,7 +1094,7 @@ mod tests {
         let (mut a, mut b, c) = (Batch::new(1), Batch::new(2), Batch::new(3));
         let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
         let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
-        assert!(!policy.reload_if_changed().unwrap());
+        assert_eq!(policy.reload_if_changed().unwrap(), None);
 
         // Swap a for b and c. The length changes, so the change is seen
         // even within the file system's timestamp resolution.
@@ -1050,7 +1102,10 @@ mod tests {
             &dir,
             &format!(r#"{{ "batches": [ {}, {} ] }}"#, b.entry(), c.entry()),
         );
-        assert!(policy.reload_if_changed().unwrap());
+        // The reload names the batches it added.
+        let mut added = vec![b.id, c.id];
+        added.sort_unstable();
+        assert_eq!(policy.reload_if_changed().unwrap(), Some(added));
         assert_eq!(
             policy.admit(&address(1), &a.stamp(&address(1)), &[]).err(),
             Some(RelayReject::NotListed)
@@ -1066,6 +1121,53 @@ mod tests {
             .admit(&address(3), &b.stamp(&address(3)), &[])
             .is_ok());
         assert!(policy.status().allowlist.reload_error.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A batch the allowlist gains while the relay runs is sent to the
+    /// node as fresh, so its pushes wait for the storers to learn it
+    /// (#359); the batches listed at start and a broken file aren't.
+    #[tokio::test]
+    async fn the_watch_tells_the_node_about_newly_listed_batches() {
+        let dir = tmpdir("watch");
+        let (a, b) = (Batch::new(1), Batch::new(2));
+        let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        let (tx, mut rx) = mpsc::channel(8);
+        let watch = tokio::spawn(policy.clone().watch(Duration::from_millis(20), tx));
+        async fn next(rx: &mut mpsc::Receiver<ControlCommand>) -> Option<[u8; 32]> {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ControlCommand::NoteFreshBatch { batch_id, ack })) => {
+                    let _ = ack.send(ControlAck::Ok {
+                        message: String::new(),
+                    });
+                    Some(batch_id)
+                }
+                Ok(Some(_)) => panic!("unexpected command"),
+                Ok(None) | Err(_) => None,
+            }
+        }
+        // Nothing for the list the relay started with.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        assert_eq!(next(&mut rx).await, Some(b.id));
+
+        // A broken file, then the same list again: nothing new.
+        write(&dir, "{ not json");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {},  {} ] }}"#, b.entry(), a.entry()),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(policy.status().allowlist.reload_error.is_none());
+        watch.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
