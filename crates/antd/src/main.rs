@@ -962,7 +962,7 @@ async fn main() -> Result<()> {
                     if let Some(heal) = policy.heal().cloned() {
                         tokio::spawn(heal.run(heal_commands));
                     }
-                    tokio::spawn(policy.watch(RELAY_ALLOWLIST_RELOAD));
+                    tokio::spawn(policy.watch(RELAY_ALLOWLIST_RELOAD, handle.commands.clone()));
                     tokio::try_join!(
                         Gateway::serve(handle.clone(), api_addr),
                         Gateway::serve_relay(handle, relay_addr),
