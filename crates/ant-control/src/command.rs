@@ -389,17 +389,6 @@ pub enum ControlCommand {
         reference: [u8; 32],
         ack: oneshot::Sender<ControlAck>,
     },
-    /// Gateway `PUT /stewardship/{address}`: re-upload the content tree
-    /// rooted at `reference` — traverse it, fetch every chunk
-    /// (cache-first via the normal fetcher), stamp each against
-    /// `batch_id`, and pushsync them all (bee `steward.Reupload`). The
-    /// ack is [`ControlAck::Ok`] on success; an unknown batch fails
-    /// with the same "batch … not usable" error `PushChunk` reports.
-    StewardshipPut {
-        reference: [u8; 32],
-        batch_id: [u8; 32],
-        ack: oneshot::Sender<ControlAck>,
-    },
     /// Register (or refresh) a postage batch with the running node so it
     /// can stamp uploads against it without a restart. Sent by the
     /// gateway right after a successful on-chain `createBatch`
