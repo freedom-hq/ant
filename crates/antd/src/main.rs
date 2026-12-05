@@ -1009,6 +1009,7 @@ async fn main() -> Result<()> {
     // same issuer registry.
     let upload_for_rediscovery = upload.clone();
     let upload_for_confirm = upload.clone();
+    let upload_for_paid = upload.clone();
     let rediscovered_at_startup = rediscover_later.is_none();
 
     // The node is "light" (publish-capable) once it can stamp + pushsync
@@ -1172,6 +1173,7 @@ async fn main() -> Result<()> {
         let settle_wanted =
             matches!(startup_settlement, Settlement::Off) && startup_refused.is_none();
         let mut full_rescan = opt.rescan_chain_history;
+        let rescan_paid = opt.rescan_chain_history;
         let client = scan_client(logs_rpc, unverified_logs_rpc(&opt));
         tokio::spawn(async move {
             let mut settle = settle_wanted;
@@ -1219,6 +1221,17 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            // Then the batches another address paid for, which take a
+            // slower scan the wallet's own don't wait on (#344).
+            if let Some(rt) = &upload_for_rediscovery {
+                spawn_paid_rediscovery(
+                    Arc::clone(rt),
+                    client.clone(),
+                    postage_contract.clone(),
+                    data_dir.clone(),
+                    rescan_paid,
+                );
+            }
             if let (Some(since), Some(rt)) = (provisional, &upload_for_rediscovery) {
                 confirm_unverified_scan(
                     Some(rt),
@@ -1260,6 +1273,24 @@ async fn main() -> Result<()> {
             )
             .await;
         });
+    }
+
+    // Without a write RPC the wallet's own rediscovery ran at startup;
+    // the batches another address paid for follow here, in the background
+    // (#344). A read-only node (no batch, no way to buy) has nothing to
+    // register them into.
+    if let (true, Some(rt), Some(logs_rpc)) = (
+        rediscovered_at_startup,
+        upload_for_paid,
+        resolve_logs_rpc(&opt),
+    ) {
+        spawn_paid_rediscovery(
+            rt,
+            scan_client(logs_rpc, unverified_logs_rpc(&opt)),
+            opt.postage_contract.clone(),
+            data_dir.clone(),
+            opt.rescan_chain_history,
+        );
     }
 
     if opt.no_control_socket && opt.no_http_api {
@@ -2748,6 +2779,97 @@ async fn rediscover_into(
         "background batch rediscovery finished; /stamps lists every batch found",
     );
     Ok(provisional)
+}
+
+/// Register the batches another address created for `rt`'s owner (#344),
+/// in the background: [`ant_chain::discover::paid_batches`], retried with
+/// the shared backoff until a pass succeeds. Its scan is saved, so a
+/// retry, like a later start, reads only what's left. With `full_rescan`
+/// (`--rescan-chain-history`) the first pass reads the history again.
+fn spawn_paid_rediscovery(
+    rt: Arc<UploadRuntime>,
+    client: ant_chain::ChainClient,
+    postage_contract: String,
+    data_dir: PathBuf,
+    full_rescan: bool,
+) {
+    tokio::spawn(async move {
+        for attempt in 0u32.. {
+            // A full rescan that failed part-way saved its progress from the
+            // deploy block on: the retry continues it.
+            let full = full_rescan && attempt == 0;
+            match rediscover_paid_into(&rt, &client, &postage_contract, &data_dir, full).await {
+                Ok(()) => return,
+                Err(e) => {
+                    let delay = ant_chain::discover::rediscovery_retry_delay(attempt);
+                    tracing::warn!(
+                        target: "antd",
+                        "scan for batches another address paid for failed: {e}; retrying in {}s",
+                        delay.as_secs(),
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    });
+}
+
+/// One pass of [`spawn_paid_rediscovery`]: open the batches it finds that
+/// `rt` doesn't hold yet, as [`rediscover_into`] does, and register them.
+async fn rediscover_paid_into(
+    rt: &UploadRuntime,
+    client: &ant_chain::ChainClient,
+    postage_contract: &str,
+    data_dir: &Path,
+    full_rescan: bool,
+) -> Result<(), ant_chain::RpcError> {
+    let known = |id: &[u8; 32]| {
+        rt.issuers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
+    };
+    let found: Vec<_> = ant_chain::discover::paid_batches(
+        client,
+        postage_contract,
+        &rt.batch_owner,
+        data_dir,
+        full_rescan,
+    )
+    .await?
+    .into_iter()
+    .filter(|b| !known(&b.batch_id))
+    .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    let dir = data_dir.to_path_buf();
+    let opened = match tokio::task::spawn_blocking(move || open_rediscovered(found, &dir)).await {
+        Ok(opened) => opened,
+        Err(e) => {
+            tracing::warn!(
+                target: "antd",
+                "opening batches another address paid for failed: {e}; continuing without them",
+            );
+            Vec::new()
+        }
+    };
+    let mut issuers = rt
+        .issuers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (id, issuer) in opened {
+        if issuers.contains_key(&id) {
+            continue;
+        }
+        tracing::info!(
+            target: "antd",
+            batch = %format!("0x{}", hex::encode(id)),
+            "registered a postage batch another address paid for",
+        );
+        issuers.insert(id, issuer);
+    }
+    Ok(())
 }
 
 /// Confirm a transfer scan that read part of the history only from the

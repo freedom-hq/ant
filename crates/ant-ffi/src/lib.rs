@@ -3187,8 +3187,12 @@ pub unsafe extern "C" fn ant_storage_discover(
 /// scan never revisits. As slow as the first scan behind a range-capped
 /// RPC (minutes), so don't call it at every start. It reads through the
 /// transport only, never from [`ant_set_unverified_logs_rpc`]'s
-/// unverified source: the scan it replaces may be confirmed. Same return
-/// value. Requires the `chain` build feature.
+/// unverified source: the scan it replaces may be confirmed. It also reads
+/// the batches another address created for this account again (#344;
+/// `ant_start_gateway` finds them in the background otherwise): those logs
+/// may come from the unverified source, since every batch they name is
+/// checked through the transport. Same return value. Requires the `chain`
+/// build feature.
 ///
 /// # Safety
 ///

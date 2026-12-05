@@ -13,7 +13,12 @@
 //!    deployed, so the node adopts it instead of deploying a fresh one
 //!    (stranding the old balance).
 //!
-//! Both read a single cheap scan, [`refresh_transfer_scan`]: the ERC-20
+//! A third, [`paid_batches`], finds the batches *another* address created
+//! for this EOA (#344), which no transfer of its own shows: it reads every
+//! `BatchCreated` log of the `PostageStamp` contract, so it is slower and
+//! runs after the other two, in the background.
+//!
+//! The first two read a single cheap scan, [`refresh_transfer_scan`]: the ERC-20
 //! `Transfer` event on the xBZZ token, filtered by the indexed `from`
 //! topic = node EOA. That filter returns only the node's own outgoing
 //! transfers (a tiny set), and every funded chequebook / bought batch
@@ -1790,6 +1795,357 @@ pub async fn verify_persisted_batch(
         },
         Err(e) => PersistedBatchVerdict::Unverified(e),
     }
+}
+
+/// Block the Gnosis `PostageStamp` contract
+/// ([`crate::GNOSIS_POSTAGE_STAMP`]) was deployed in: no batch on it is
+/// older, so [`paid_batches`] starts its first scan here (bee's
+/// `MainnetPostageStampStartBlock`).
+pub const GNOSIS_POSTAGE_DEPLOY_BLOCK: u64 = 31_305_656;
+
+/// Where [`paid_batches`]' first scan starts for `postage_contract`: the
+/// Gnosis contract's deploy block, or block 0 for another contract (a dev
+/// chain's), whose deploy block ant doesn't know.
+fn postage_deploy_block(postage_contract: &str) -> u64 {
+    if postage_contract.eq_ignore_ascii_case(crate::GNOSIS_POSTAGE_STAMP) {
+        GNOSIS_POSTAGE_DEPLOY_BLOCK
+    } else {
+        0
+    }
+}
+
+/// Version of the persisted [`PaidScan`] file.
+const PAID_SCAN_VERSION: u32 = 1;
+
+/// The `BatchCreated` logs read so far for one owner (#344): how far, and
+/// the batches they name with that owner. Kept in the data dir, so only the
+/// first pass reads the contract's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaidScan {
+    chain_id: u64,
+    postage_contract: [u8; 20],
+    owner: [u8; 20],
+    /// Every block from the contract's deploy block up to this one has been
+    /// read. Candidates above it are in the reorg tail: used, but read
+    /// again next time.
+    scanned_through: u64,
+    /// Batches a `BatchCreated` log names `owner` for, not yet found dead.
+    /// Checked against the chain on every pass ([`paid_batches`]).
+    candidates: BTreeSet<[u8; 32]>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PaidScanFile {
+    version: u32,
+    chain_id: u64,
+    postage_contract: String,
+    owner: String,
+    scanned_through: u64,
+    candidates: Vec<String>,
+}
+
+fn paid_scan_path(
+    data_dir: &std::path::Path,
+    chain_id: u64,
+    owner: &[u8; 20],
+) -> std::path::PathBuf {
+    data_dir.join(format!(
+        "paid-batch-scan-{chain_id}-0x{}.json",
+        hex::encode(owner)
+    ))
+}
+
+/// The saved [`PaidScan`] for `owner` on `chain_id` and `postage_contract`,
+/// or `None` when there is none, it's unreadable, or it is for another
+/// contract: the caller then reads from the deploy block.
+fn load_paid_scan(
+    data_dir: &std::path::Path,
+    chain_id: u64,
+    postage_contract: &[u8; 20],
+    owner: &[u8; 20],
+) -> Option<PaidScan> {
+    let path = paid_scan_path(data_dir, chain_id, owner);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(target: "ant_chain", path = %path.display(), "unreadable paid-batch scan, rescanning: {e}");
+            return None;
+        }
+    };
+    let parsed = serde_json::from_slice::<PaidScanFile>(&bytes)
+        .ok()
+        .filter(|f| f.version == PAID_SCAN_VERSION)
+        .and_then(|f| {
+            let candidates = f
+                .candidates
+                .iter()
+                .map(|c| {
+                    let mut id = [0u8; 32];
+                    hex::decode_to_slice(c.trim_start_matches("0x"), &mut id).ok()?;
+                    Some(id)
+                })
+                .collect::<Option<BTreeSet<_>>>()?;
+            Some(PaidScan {
+                chain_id: f.chain_id,
+                postage_contract: parse_addr(&f.postage_contract)?,
+                owner: parse_addr(&f.owner)?,
+                scanned_through: f.scanned_through,
+                candidates,
+            })
+        });
+    match parsed {
+        Some(scan)
+            if scan.chain_id == chain_id
+                && scan.owner == *owner
+                && scan.postage_contract == *postage_contract =>
+        {
+            Some(scan)
+        }
+        Some(_) => None,
+        None => {
+            tracing::warn!(target: "ant_chain", path = %path.display(), "malformed paid-batch scan, rescanning");
+            None
+        }
+    }
+}
+
+/// Write `scan` atomically. A failure only means the next pass reads
+/// again, so it's logged rather than returned.
+fn persist_paid_scan(data_dir: &std::path::Path, scan: &PaidScan) {
+    let file = PaidScanFile {
+        version: PAID_SCAN_VERSION,
+        chain_id: scan.chain_id,
+        postage_contract: format!("0x{}", hex::encode(scan.postage_contract)),
+        owner: format!("0x{}", hex::encode(scan.owner)),
+        scanned_through: scan.scanned_through,
+        candidates: scan
+            .candidates
+            .iter()
+            .map(|id| format!("0x{}", hex::encode(id)))
+            .collect(),
+    };
+    let path = paid_scan_path(data_dir, scan.chain_id, &scan.owner);
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let written = serde_json::to_vec_pretty(&file)
+        .map_err(std::io::Error::other)
+        .and_then(|json| std::fs::write(&tmp, json))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(target: "ant_chain", path = %path.display(), "could not save the paid-batch scan; the next pass reads again: {e}");
+    }
+}
+
+/// The owner a `BatchCreated` log names: the third word of its data
+/// (`totalAmount`, `normalisedBalance`, `owner`, `depth`, `bucketDepth`,
+/// `immutableFlag`; only `batchId` is indexed). `None` for a log too short
+/// to hold it.
+fn batch_created_owner(data: &[u8]) -> Option<[u8; 20]> {
+    let word: &[u8; 32] = data.get(64..96)?.try_into().ok()?;
+    Some(address_from_topic(word))
+}
+
+/// The funded batches another address created with `owner` as their owner
+/// (#344): a storage provider or a friend paid for them, so the node
+/// wallet's own transfers ([`owned_batches_in`]) never show them, and a
+/// node restored from its key finds them only here.
+///
+/// `owner` isn't an indexed topic of `BatchCreated`, so this reads every
+/// `BatchCreated` log of `postage_contract` (topic 0 only) and keeps the
+/// ones whose data names `owner`. On Gnosis that is about 50 000 logs
+/// (about 44 MB of JSON) in December 2026, growing by about 2 500 a month.
+/// The scan is saved in `data_dir` (`paid-batch-scan-<chain>-0x<owner>.json`)
+/// and continued from where it stopped, minus the 1 024-block reorg tail,
+/// so only the first pass reads the history; it saves its progress every
+/// 15 s and when it fails, so a first pass cut short resumes. With
+/// `full_rescan` it reads the history again from the deploy block.
+///
+/// The logs are read from the client's unverified source when it has one
+/// ([`ChainClient::with_unverified_logs`]): that is what it is for, and a
+/// source that leaves a log out costs only this discovery, while one that
+/// makes one up is caught below. While it fails, the scan reads on through
+/// `client`. Every candidate is then checked through `client`, on every
+/// pass: still owned by `owner` (owners never change) and not expired.
+/// One read as expired or not owned is dropped from the saved scan (an
+/// expired batch can't be topped up again); one whose read failed fails
+/// the pass, as in [`owned_batches_in`], and stays for the next.
+///
+/// Slower than the wallet's own rediscovery and not needed for it: both
+/// entry points run it afterwards, in the background, so `chainReady` and
+/// `/health.walletScan` never wait on it. Shared by `antd` and `ant-ffi`.
+pub async fn paid_batches(
+    client: &ChainClient,
+    postage_contract: &str,
+    owner: &[u8; 20],
+    data_dir: &std::path::Path,
+    full_rescan: bool,
+) -> Result<Vec<DiscoveredBatch>, RpcError> {
+    // One pass at a time in this process: an explicit full rescan that
+    // lands during the background pass waits for it.
+    static PAID_SCANS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _scanning = PAID_SCANS.lock().await;
+    let contract = parse_addr(postage_contract).ok_or_else(|| {
+        RpcError::Decode(format!("bad postage contract address {postage_contract}"))
+    })?;
+    let chain_id = client.eth_chain_id().await?;
+    let now = unix_now();
+    let head = plausible_head(client, now).await?;
+    let bound = max_plausible_head(now);
+    let saved = if full_rescan {
+        None
+    } else {
+        load_paid_scan(data_dir, chain_id, &contract, owner)
+    };
+    // Checked against the head as the transfer scan is ([`fit_to_head`]).
+    let saved = match saved {
+        Some(s) if s.scanned_through > bound => {
+            tracing::warn!(
+                target: "ant_chain",
+                saved_through = s.scanned_through,
+                head,
+                "saved paid-batch scan reaches past any plausible chain head; reading the history again",
+            );
+            None
+        }
+        Some(s) if s.scanned_through > head => {
+            return Err(RpcError::Rpc(format!(
+                "chain head {head} is below block {}, which an earlier scan already read; the RPC \
+                 is behind, or was wrong then",
+                s.scanned_through
+            )));
+        }
+        other => other,
+    };
+    let deploy = postage_deploy_block(postage_contract);
+    let mut scan = saved.unwrap_or(PaidScan {
+        chain_id,
+        postage_contract: contract,
+        owner: *owner,
+        scanned_through: deploy.saturating_sub(1),
+        candidates: BTreeSet::new(),
+    });
+    let from = scan.scanned_through.saturating_add(1);
+    let settled = head.saturating_sub(RESCAN_TAIL);
+    let started = std::time::Instant::now();
+    let topics = json!([format!("0x{}", hex::encode(batch_created_event_topic()))]);
+    let mut saved_at = std::time::Instant::now();
+    let mut logs_read = 0u64;
+    let mut take = |scan: &mut PaidScan, end: u64, logs: Vec<LogEntry>| {
+        logs_read += logs.len() as u64;
+        for log in logs {
+            if log.address != contract {
+                continue;
+            }
+            if let (Some(id), Some(named)) = (log.topics.get(1), batch_created_owner(&log.data)) {
+                if named == *owner {
+                    scan.candidates.insert(*id);
+                }
+            }
+        }
+        scan.scanned_through = scan.scanned_through.max(end.min(settled));
+        if saved_at.elapsed() >= SCAN_SAVE_EVERY {
+            persist_paid_scan(data_dir, scan);
+            saved_at = std::time::Instant::now();
+        }
+    };
+    if from <= head {
+        let mut next = from;
+        if let Some(unverified) = client.unverified_logs() {
+            let read = unverified
+                .scan_logs_with(
+                    postage_contract,
+                    &topics,
+                    from,
+                    head,
+                    1,
+                    u64::MAX,
+                    &mut LogPace::new(),
+                    |end, logs| {
+                        next = end.saturating_add(1);
+                        take(&mut scan, end, logs);
+                    },
+                )
+                .await;
+            match read {
+                Ok(None) => next = head.saturating_add(1),
+                Ok(Some(rest)) => next = rest,
+                Err(e) => tracing::warn!(
+                    target: "ant_chain",
+                    from_block = next,
+                    error = %without_urls(&e.to_string()),
+                    "the unverified log source failed; reading the paid-batch scan on through the verified route",
+                ),
+            }
+        }
+        if next <= head {
+            let read = client
+                .scan_logs_with(
+                    postage_contract,
+                    &topics,
+                    next,
+                    head,
+                    1,
+                    u64::MAX,
+                    &mut LogPace::new(),
+                    |end, logs| take(&mut scan, end, logs),
+                )
+                .await;
+            if let Err(e) = read {
+                persist_paid_scan(data_dir, &scan);
+                return Err(e);
+            }
+        }
+    }
+    persist_paid_scan(data_dir, &scan);
+
+    // Check every candidate: a log says who the batch was made for, the
+    // chain says whether it still is and whether it is still funded.
+    let mut found = Vec::new();
+    let mut dead = Vec::new();
+    for id in &scan.candidates {
+        let meta = crate::fetch_postage_batch_meta(client, postage_contract, id).await?;
+        // Zero: expired and evicted (or never mined, for a log from the
+        // reorg tail, which the next pass reads again). Another address:
+        // the log was wrong, since a batch's owner never changes.
+        if meta.batch_owner_eth != *owner {
+            dead.push(*id);
+            continue;
+        }
+        let remaining = client
+            .postage_remaining_balance(postage_contract, id)
+            .await?;
+        if remaining == 0 {
+            // Expired; it can't be topped up again.
+            dead.push(*id);
+            continue;
+        }
+        found.push(DiscoveredBatch {
+            batch_id: *id,
+            depth: meta.depth,
+            bucket_depth: meta.bucket_depth,
+            immutable: meta.immutable,
+            remaining_balance: remaining,
+        });
+    }
+    if !dead.is_empty() {
+        for id in &dead {
+            scan.candidates.remove(id);
+        }
+        persist_paid_scan(data_dir, &scan);
+    }
+    tracing::info!(
+        target: "ant_chain",
+        chain_id,
+        from_block = from,
+        scanned_through = scan.scanned_through,
+        logs = logs_read,
+        funded = found.len(),
+        dropped = dead.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "paid-batch scan up to date",
+    );
+    Ok(found)
 }
 
 /// The SWAP chequebook `scan`'s wallet deployed. Every funded chequebook
@@ -4707,5 +5063,377 @@ mod tests {
         assert_eq!(ranges[0], full);
         assert_eq!(ranges.last().unwrap().1, full.1);
         assert!(ranges.len() <= 8, "{ranges:?}");
+    }
+
+    // --- batches another address paid for (issue #344) ---
+
+    const PAID_BATCH: [u8; 32] = [0xd1; 32];
+    const STRANGERS_BATCH: [u8; 32] = [0xd2; 32];
+    const EXPIRED_BATCH: [u8; 32] = [0xd3; 32];
+    /// A log that names the node, for a batch the chain says is someone
+    /// else's: what a lying log source would serve.
+    const FAKE_BATCH: [u8; 32] = [0xd4; 32];
+    const LATER_BATCH: [u8; 32] = [0xd5; 32];
+    const STRANGER: [u8; 20] = [0x5e; 20];
+
+    /// One `BatchCreated` log a [`PaidChain`] serves.
+    #[derive(Clone, Copy)]
+    struct Created {
+        block: u64,
+        id: [u8; 32],
+        named_owner: [u8; 20],
+    }
+
+    /// What the contract answers for one batch: its owner and remaining
+    /// balance.
+    type BatchState = ([u8; 20], u128);
+
+    /// A chain for [`paid_batches`]: `BatchCreated` logs, and what the
+    /// contract answers per batch. Every method it serves is counted.
+    #[derive(Default)]
+    struct PaidChain {
+        head: std::sync::atomic::AtomicU64,
+        created: Mutex<Vec<Created>>,
+        /// Owner and remaining balance on chain, per batch.
+        state: Mutex<BTreeMap<[u8; 32], BatchState>>,
+        ranges: Mutex<Vec<(u64, u64)>>,
+        topics: Mutex<Vec<serde_json::Value>>,
+        /// Batches an `eth_call` asked about.
+        asked: Mutex<Vec<[u8; 32]>>,
+        /// Refuse wider `eth_getLogs` ranges.
+        cap: Option<u64>,
+        /// Fail every `eth_getLogs` once this many have succeeded.
+        fail_after: Mutex<Option<usize>>,
+        /// Answer `eth_getLogs` with an error, always.
+        no_logs: bool,
+    }
+
+    impl PaidChain {
+        fn new(head: u64) -> Self {
+            let chain = Self::default();
+            chain.head.store(head, std::sync::atomic::Ordering::SeqCst);
+            chain
+        }
+
+        fn create(&self, block: u64, id: [u8; 32], named_owner: [u8; 20], remaining: u128) {
+            self.created.lock().unwrap().push(Created {
+                block,
+                id,
+                named_owner,
+            });
+            self.state
+                .lock()
+                .unwrap()
+                .insert(id, (named_owner, remaining));
+        }
+    }
+
+    fn batch_created_log(c: &Created) -> serde_json::Value {
+        let mut data = Vec::new();
+        for word in [
+            word_hex(&[1]),
+            word_hex(&[2]),
+            word_hex(&c.named_owner),
+            word_hex(&[17]),
+            word_hex(&[16]),
+            word_hex(&[1]),
+        ] {
+            data.push(word.trim_start_matches("0x").to_string());
+        }
+        json!({
+            "address": crate::GNOSIS_POSTAGE_STAMP,
+            "topics": [
+                format!("0x{}", hex::encode(batch_created_event_topic())),
+                word_hex(&c.id),
+            ],
+            "data": format!("0x{}", data.concat()),
+            "transactionHash": format!("0x{}", "ab".repeat(32)),
+            "blockNumber": format!("0x{:x}", c.block),
+        })
+    }
+
+    impl ChainTransport for PaidChain {
+        fn serve(&self, request_json: &str) -> Option<String> {
+            let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
+            let hex_u64 =
+                |v: &serde_json::Value| u64::from_str_radix(&v.as_str().unwrap()[2..], 16).unwrap();
+            let refuse = |message: &str| {
+                Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "error": {"code": -32603, "message": message},
+                    })
+                    .to_string(),
+                )
+            };
+            let result = match req["method"].as_str().unwrap() {
+                "eth_chainId" => json!(format!("0x{GNOSIS:x}")),
+                "eth_blockNumber" => json!(format!(
+                    "0x{:x}",
+                    self.head.load(std::sync::atomic::Ordering::SeqCst)
+                )),
+                "eth_getLogs" => {
+                    let filter = &req["params"][0];
+                    assert!(filter["address"]
+                        .as_str()
+                        .unwrap()
+                        .eq_ignore_ascii_case(crate::GNOSIS_POSTAGE_STAMP));
+                    if self.no_logs {
+                        return refuse("backend unavailable");
+                    }
+                    let (from, to) = (hex_u64(&filter["fromBlock"]), hex_u64(&filter["toBlock"]));
+                    if self.cap.is_some_and(|cap| to - from + 1 > cap) {
+                        return refuse("block range too large");
+                    }
+                    if *self.fail_after.lock().unwrap() == Some(0) {
+                        return refuse("backend unavailable");
+                    }
+                    if let Some(n) = self.fail_after.lock().unwrap().as_mut() {
+                        *n -= 1;
+                    }
+                    self.ranges.lock().unwrap().push((from, to));
+                    self.topics.lock().unwrap().push(filter["topics"].clone());
+                    let logs: Vec<_> = self
+                        .created
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|c| (from..=to).contains(&c.block))
+                        .map(batch_created_log)
+                        .collect();
+                    json!(logs)
+                }
+                "eth_call" => {
+                    let data = req["params"][0]["data"].as_str().unwrap();
+                    let mut id = [0u8; 32];
+                    hex::decode_to_slice(&data[10..74], &mut id).unwrap();
+                    self.asked.lock().unwrap().push(id);
+                    let (owner, remaining) = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(([0; 20], 0));
+                    json!(match &data[0..10] {
+                        "0x2182ddb1" => word_hex(&owner),
+                        "0x44beae8e" => word_hex(&[17]),
+                        "0x32ac57dd" => word_hex(&[16]),
+                        "0xd968f44b" => word_hex(&[1]),
+                        "0xd71ba7c4" => word_hex(&remaining.to_be_bytes()),
+                        other => panic!("unscripted eth_call selector {other}"),
+                    })
+                }
+                other => panic!("unscripted method {other}"),
+            };
+            Some(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string())
+        }
+    }
+
+    fn paid_client(chain: &std::sync::Arc<PaidChain>) -> ChainClient {
+        ChainClient::new("http://127.0.0.1:1").with_transport(Some(chain.clone()))
+    }
+
+    #[test]
+    fn batch_created_owner_is_the_third_data_word() {
+        let c = Created {
+            block: 1,
+            id: PAID_BATCH,
+            named_owner: NODE_EOA,
+        };
+        let log = parse_log_entry(&batch_created_log(&c)).unwrap();
+        assert_eq!(batch_created_owner(&log.data), Some(NODE_EOA));
+        assert_eq!(batch_created_owner(&log.data[..95]), None);
+    }
+
+    /// A batch a stranger created for the node is found; the stranger's own
+    /// batch, an expired one and one a log misattributes are not, and the
+    /// last two are dropped from the saved scan for good. The next pass
+    /// reads only the blocks since (and the reorg tail).
+    #[tokio::test]
+    async fn paid_batches_finds_what_another_address_created_for_the_node() {
+        let dir = scratch_dir("paid-find");
+        let chain = std::sync::Arc::new(PaidChain::new(HEAD));
+        chain.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 10, PAID_BATCH, NODE_EOA, 42);
+        chain.create(
+            GNOSIS_POSTAGE_DEPLOY_BLOCK + 20,
+            STRANGERS_BATCH,
+            STRANGER,
+            42,
+        );
+        chain.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 30, EXPIRED_BATCH, NODE_EOA, 0);
+        chain.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 40, FAKE_BATCH, NODE_EOA, 42);
+        chain
+            .state
+            .lock()
+            .unwrap()
+            .insert(FAKE_BATCH, (STRANGER, 42));
+        let client = paid_client(&chain);
+
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap();
+        let ids: Vec<_> = found.iter().map(|b| b.batch_id).collect();
+        assert_eq!(ids, vec![PAID_BATCH]);
+        assert_eq!(
+            (found[0].depth, found[0].bucket_depth, found[0].immutable),
+            (17, 16, true)
+        );
+        assert_eq!(found[0].remaining_balance, 42);
+        // From the contract's deploy block, filtered on the event alone.
+        assert_eq!(
+            chain.ranges.lock().unwrap().clone(),
+            vec![(GNOSIS_POSTAGE_DEPLOY_BLOCK, HEAD)]
+        );
+        assert_eq!(
+            chain.topics.lock().unwrap()[0],
+            json!([format!("0x{}", hex::encode(batch_created_event_topic()))])
+        );
+        let saved = load_paid_scan(
+            &dir,
+            GNOSIS,
+            &parse_addr(crate::GNOSIS_POSTAGE_STAMP).unwrap(),
+            &NODE_EOA,
+        )
+        .unwrap();
+        assert_eq!(saved.scanned_through, HEAD - RESCAN_TAIL);
+        assert_eq!(saved.candidates, BTreeSet::from([PAID_BATCH]));
+
+        // Later: one more batch, and a pass that reads only the new blocks.
+        chain
+            .head
+            .store(HEAD + 2_000, std::sync::atomic::Ordering::SeqCst);
+        chain.create(HEAD + 1_500, LATER_BATCH, NODE_EOA, 7);
+        chain.ranges.lock().unwrap().clear();
+        chain.asked.lock().unwrap().clear();
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap();
+        let ids: BTreeSet<_> = found.iter().map(|b| b.batch_id).collect();
+        assert_eq!(ids, BTreeSet::from([PAID_BATCH, LATER_BATCH]));
+        assert_eq!(
+            chain.ranges.lock().unwrap().clone(),
+            vec![(HEAD - RESCAN_TAIL + 1, HEAD + 2_000)]
+        );
+        let asked: BTreeSet<_> = chain.asked.lock().unwrap().iter().copied().collect();
+        assert_eq!(asked, BTreeSet::from([PAID_BATCH, LATER_BATCH]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pass cut short keeps what it read, and the next one goes on from
+    /// there; a full rescan reads from the deploy block again.
+    #[tokio::test]
+    async fn paid_scan_resumes_and_a_full_rescan_starts_over() {
+        let dir = scratch_dir("paid-resume");
+        let chain = std::sync::Arc::new(PaidChain {
+            cap: Some(4_000_000),
+            ..PaidChain::default()
+        });
+        chain.head.store(HEAD, std::sync::atomic::Ordering::SeqCst);
+        chain.create(HEAD - 2_000_000, PAID_BATCH, NODE_EOA, 42);
+        *chain.fail_after.lock().unwrap() = Some(2);
+        let client = paid_client(&chain);
+
+        let err = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("backend unavailable"), "{err}");
+        let contract = parse_addr(crate::GNOSIS_POSTAGE_STAMP).unwrap();
+        let partial = load_paid_scan(&dir, GNOSIS, &contract, &NODE_EOA).unwrap();
+        let read = chain.ranges.lock().unwrap().clone();
+        assert_eq!(read.len(), 2);
+        assert_eq!(partial.scanned_through, read[1].1);
+
+        *chain.fail_after.lock().unwrap() = None;
+        chain.ranges.lock().unwrap().clear();
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            chain.ranges.lock().unwrap()[0].0,
+            partial.scanned_through + 1,
+            "goes on from where the failed pass stopped"
+        );
+
+        chain.ranges.lock().unwrap().clear();
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            chain.ranges.lock().unwrap()[0].0,
+            GNOSIS_POSTAGE_DEPLOY_BLOCK
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With an unverified source, the logs come from it and every batch is
+    /// checked through the verified route, which drops one the source made
+    /// up. While the source fails, the verified route reads the logs.
+    #[tokio::test]
+    async fn paid_scan_reads_logs_unverified_and_checks_batches_verified() {
+        let dir = scratch_dir("paid-unverified");
+        let verified = std::sync::Arc::new(PaidChain {
+            no_logs: true,
+            ..PaidChain::default()
+        });
+        verified
+            .head
+            .store(HEAD, std::sync::atomic::Ordering::SeqCst);
+        verified
+            .state
+            .lock()
+            .unwrap()
+            .insert(PAID_BATCH, (NODE_EOA, 42));
+        let unverified = std::sync::Arc::new(PaidChain::new(HEAD));
+        unverified.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 10, PAID_BATCH, NODE_EOA, 42);
+        // Made up: the verified route has never heard of it.
+        unverified.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 20, FAKE_BATCH, NODE_EOA, 42);
+        let client = paid_client(&verified).with_unverified_logs_client(Some(
+            ChainClient::new("http://127.0.0.1:1").with_transport(Some(unverified.clone())),
+        ));
+
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            vec![PAID_BATCH]
+        );
+        assert!(verified.ranges.lock().unwrap().is_empty());
+        assert!(
+            unverified.asked.lock().unwrap().is_empty(),
+            "checks go through the verified route"
+        );
+
+        // The unverified source fails: the verified route reads the logs.
+        let dir2 = scratch_dir("paid-unverified-down");
+        let verified = std::sync::Arc::new(PaidChain::new(HEAD));
+        verified.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 10, PAID_BATCH, NODE_EOA, 42);
+        let down = std::sync::Arc::new(PaidChain {
+            no_logs: true,
+            ..PaidChain::default()
+        });
+        let client = paid_client(&verified).with_unverified_logs_client(Some(
+            ChainClient::new("http://127.0.0.1:1").with_transport(Some(down)),
+        ));
+        let found = paid_batches(
+            &client,
+            crate::GNOSIS_POSTAGE_STAMP,
+            &NODE_EOA,
+            &dir2,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            verified.ranges.lock().unwrap().clone(),
+            vec![(GNOSIS_POSTAGE_DEPLOY_BLOCK, HEAD)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
