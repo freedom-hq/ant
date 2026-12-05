@@ -292,7 +292,10 @@ impl ChainClient {
     /// While a read from it fails, the scan reads on window by window
     /// through this client, as without one, trying it again every 64
     /// windows; the span is marked unconfirmed only once it has served a
-    /// window. Only the transfer scan uses it.
+    /// window. The transfer scan uses it so, and the scan for batches
+    /// another address created for the node ([`discover::paid_batches`])
+    /// reads its logs from it, checking every batch it names through this
+    /// client.
     #[must_use]
     pub fn with_unverified_logs(mut self, url: Option<String>) -> Self {
         self.unverified_logs = url.map(|u| std::sync::Arc::new(ChainClient::new(u)));

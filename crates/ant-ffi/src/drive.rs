@@ -143,6 +143,9 @@ pub(crate) struct ChainInit {
     /// don't both scan and double-register the same batch: the second
     /// waits and then sees the flag.
     batches_rediscovered: tokio::sync::Mutex<bool>,
+    /// As `batches_rediscovered`, for the batches another address created
+    /// for this account ([`Self::rediscover_paid`], #344).
+    paid_rediscovered: tokio::sync::Mutex<bool>,
     /// The background retry of a failed rediscovery
     /// ([`Self::retry_rediscovery`]): at most one per handle, however
     /// often the host re-calls `ant_start_gateway`.
@@ -248,6 +251,7 @@ impl ChainInit {
             upload,
             unverified: std::sync::Mutex::new(unverified),
             batches_rediscovered: tokio::sync::Mutex::new(false),
+            paid_rediscovered: tokio::sync::Mutex::new(false),
             rediscovery_retry: std::sync::Mutex::new(RediscoveryRetry::default()),
             unconfirmed: std::sync::atomic::AtomicBool::new(false),
             confirm_loop: std::sync::Mutex::new(ConfirmLoop::default()),
@@ -277,6 +281,9 @@ impl ChainInit {
     ///    settlement on. Nothing is deployed or funded here: both spend
     ///    the user's funds, which only an explicit host call
     ///    ([`deploy_chequebook`]) or a storage buy may do.
+    /// 4. Register batches another address created for this account
+    ///    ([`Self::rediscover_paid`], #344). Its scan is slower, so it runs
+    ///    alongside step 1's recheck, after steps 2 and 3 have reported.
     ///
     /// Returns the chequebook this run switched settlement on for, if
     /// any; [`Self::run_reporting`] hands it over as soon as step 3
@@ -334,6 +341,7 @@ impl ChainInit {
                     .await;
             }
         };
+        let paid = self.rediscover_paid(chain, cmd_tx, data_dir);
         let follow_up = async {
             let Some(epoch) = retry else {
                 return;
@@ -359,7 +367,7 @@ impl ChainInit {
                 }
             }
         };
-        tokio::join!(recheck, follow_up);
+        tokio::join!(recheck, follow_up, paid);
     }
 
     /// Report a rediscovery that will run (`/health.walletScan` =
@@ -591,6 +599,47 @@ impl ChainInit {
             );
         }
         all_registered
+    }
+
+    /// Step 4 of [`Self::run`]: register the batches another address
+    /// created for this account (a storage provider that pays for them),
+    /// which the wallet's own transfer scan can't show (#344): the shared
+    /// [`ant_chain::discover::paid_batches`], once per handle. Its scan is
+    /// saved, so only the first pass reads the `PostageStamp` history. A
+    /// failed pass logs, and the next `ant_start_gateway` with an RPC runs
+    /// it again, continuing the saved scan. Returns whether it is complete
+    /// for this handle.
+    async fn rediscover_paid(
+        &self,
+        chain: &ant_chain::ChainClient,
+        cmd_tx: &mpsc::Sender<ControlCommand>,
+        data_dir: &std::path::Path,
+    ) -> bool {
+        let mut done = self.paid_rediscovered.lock().await;
+        if *done {
+            return true;
+        }
+        let found = match ant_chain::discover::paid_batches(
+            chain,
+            ant_chain::GNOSIS_POSTAGE_STAMP,
+            &self.upload.batch_owner,
+            data_dir,
+            false,
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(
+                    target: "ant-ffi",
+                    "scan for batches another address paid for failed: {e}; the next gateway \
+                     start tries again",
+                );
+                return false;
+            }
+        };
+        *done = self.register_found(cmd_tx, found).await;
+        *done
     }
 
     /// Register the batches in `found` this handle doesn't hold yet.
@@ -1464,6 +1513,9 @@ async fn owned_batches(
 /// whole transfer history again and replaces it: the way back from a
 /// saved scan an RPC once answered incompletely, which nothing automatic
 /// revisits. Hosts call the plain form at every start, so it stays cheap.
+/// The full form also reads the batches another address created for this
+/// account again ([`ant_chain::discover::paid_batches`], #344), which the
+/// gateway's chain init otherwise finds in the background.
 ///
 /// A plain discover that read part of the history only from the
 /// unverified source ([`crate::ant_set_unverified_logs_rpc`]) starts the
@@ -1509,6 +1561,36 @@ pub(crate) fn storage_discover(
             let chequebook =
                 ensure_settlement_best_effort(&cmd_tx, &chain, secret, &data_dir, eth).await;
             sync_gateway_chequebook(&h.gateway_chequebook, &eth, chequebook);
+        }
+        // An explicit search of the whole history also reads the batches
+        // another address created for this account again (#344); the plain
+        // discover leaves them to the gateway's background pass. They don't
+        // switch settlement on: a provider's batch uploads through its relay.
+        if full_rescan {
+            let paid = ant_chain::discover::paid_batches(
+                &chain,
+                ant_chain::GNOSIS_POSTAGE_STAMP,
+                &eth,
+                &data_dir,
+                true,
+            )
+            .await
+            .map_err(|e| DriveError::Op(format!("search the chain for your storage: {e}")))?;
+            for b in paid
+                .iter()
+                .filter(|b| !found.iter().any(|f| f.batch_id == b.batch_id))
+            {
+                register_batch(
+                    &cmd_tx,
+                    b.batch_id,
+                    b.depth,
+                    b.bucket_depth,
+                    b.immutable,
+                    None,
+                )
+                .await?;
+                registered.push(format!("0x{}", hex::encode(b.batch_id)));
+            }
         }
         let status = postage_status_json(&cmd_tx).await?;
         // `status` is already a JSON document; splice it in raw.
@@ -5588,6 +5670,99 @@ mod chain_tests {
         assert_eq!(script.seen("eth_getLogs"), scans, "no rescan on restart");
         assert_eq!(node.lock().unwrap().registered, vec![lost]);
         assert_eq!(node.lock().unwrap().enabled, vec![CANDIDATE]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Chain init's step 4 registers a batch another address created for
+    /// this account (#344), which none of the wallet's own transfers
+    /// shows, and only once per handle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chain_init_registers_batches_another_address_paid_for() {
+        struct PaidScript {
+            owner: [u8; 20],
+            paid: [u8; 32],
+            logs: std::sync::atomic::AtomicUsize,
+        }
+        impl ChainTransport for PaidScript {
+            fn serve(&self, request_json: &str) -> Option<String> {
+                let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
+                let head = ant_chain::discover::GNOSIS_POSTAGE_DEPLOY_BLOCK + 5_000;
+                let result = match req["method"].as_str().unwrap() {
+                    "eth_chainId" => json!("0x64"),
+                    "eth_blockNumber" => json!(format!("0x{head:x}")),
+                    "eth_getLogs" => {
+                        self.logs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let data: String = [
+                            word_hex(&[1]),
+                            word_hex(&[2]),
+                            word_hex(&self.owner),
+                            word_hex(&[20]),
+                            word_hex(&[16]),
+                            word_hex(&[0]),
+                        ]
+                        .iter()
+                        .map(|w| w[2..].to_string())
+                        .collect();
+                        json!([{
+                            "address": ant_chain::GNOSIS_POSTAGE_STAMP,
+                            "topics": [
+                                format!("0x{}", hex::encode(ant_chain::tx::batch_created_event_topic())),
+                                word_hex(&self.paid),
+                            ],
+                            "data": format!("0x{data}"),
+                            "transactionHash": format!("0x{}", "ab".repeat(32)),
+                            "blockNumber": format!(
+                                "0x{:x}",
+                                ant_chain::discover::GNOSIS_POSTAGE_DEPLOY_BLOCK + 100
+                            ),
+                        }])
+                    }
+                    "eth_call" => {
+                        let data = req["params"][0]["data"].as_str().unwrap();
+                        json!(match &data[0..10] {
+                            "0x2182ddb1" => word_hex(&self.owner), // batchOwner
+                            "0x44beae8e" => word_hex(&[20]),       // batchDepth
+                            "0x32ac57dd" => word_hex(&[16]),       // bucketDepth
+                            "0xd968f44b" => word_hex(&[0]),        // immutableFlag
+                            "0xd71ba7c4" => word_hex(&[42]),       // remainingBalance
+                            other => panic!("unscripted eth_call {other}"),
+                        })
+                    }
+                    other => panic!("unscripted method {other}"),
+                };
+                Some(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string())
+            }
+        }
+
+        let (_, eth) = node_wallet();
+        let dir = scratch("chain-init-paid");
+        let postage = dir.join("postage");
+        std::fs::create_dir_all(&postage).unwrap();
+        let upload = std::sync::Arc::new(ant_p2p::UploadRuntime {
+            issuers: Mutex::new(std::collections::HashMap::new()),
+            stamp_key: NODE_KEY,
+            batch_owner: eth,
+            postage_dir: postage,
+        });
+        let init = super::ChainInit::new(upload);
+        let paid = [0xd1u8; 32];
+        let script = std::sync::Arc::new(PaidScript {
+            owner: eth,
+            paid,
+            logs: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let chain = ChainClient::new("http://127.0.0.1:1").with_transport(Some(script.clone()));
+        let (cmd_tx, node) = fake_node();
+
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        assert_eq!(node.lock().unwrap().registered, vec![paid]);
+        let logs = script.logs.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(logs, 1);
+
+        // Once per handle: a gateway restart doesn't scan again.
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        assert_eq!(script.logs.load(std::sync::atomic::Ordering::SeqCst), logs);
+        assert_eq!(node.lock().unwrap().registered, vec![paid]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
