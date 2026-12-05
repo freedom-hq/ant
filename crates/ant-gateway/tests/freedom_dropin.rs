@@ -217,6 +217,7 @@ fn enabled_postage_router() -> axum::Router {
                 bucket_depth: 16,
                 immutable: false,
                 bucket_fill_max: 7,
+                issued_chunks: 30,
                 ..PostageStatusView::default()
             };
             let _ = ack.send(ControlAck::PostageList(vec![view]));
@@ -247,6 +248,9 @@ async fn stamps_lists_configured_batch_as_usable() {
     assert_eq!(stamps[0]["immutableFlag"], false);
     assert_eq!(stamps[0]["exists"], true);
     assert_eq!(stamps[0]["utilization"], 7);
+    // Ant extension: the chunks stamped, beside the fullest bucket
+    // (freedom-hq/pinnow#17).
+    assert_eq!(stamps[0]["stampedChunks"], 30);
 }
 
 #[tokio::test]

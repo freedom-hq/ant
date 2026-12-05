@@ -97,6 +97,18 @@ struct StampEntry {
     /// upload mode, issue #345). Absent when they are pushed directly.
     #[serde(skip_serializing_if = "Option::is_none")]
     relay: Option<String>,
+    /// Ant extension, not in bee's shape: how many chunks this node has
+    /// stamped with the batch, so a client can show what was stored
+    /// (freedom-hq/pinnow#17). `utilization` is the fullest bucket's fill,
+    /// which decides when the batch is full but overstates a small upload
+    /// up to `2^bucketDepth` times.
+    ///
+    /// Each chunk counts once: stamping a chunk again (a re-upload, a heal,
+    /// a retry) reuses its slot. It counts this node's issuer only, so not
+    /// stamps another node signed with the same key. A mutable batch's full
+    /// bucket starts over at zero, so past that it undercounts.
+    #[serde(rename = "stampedChunks")]
+    stamped_chunks: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,6 +156,7 @@ impl StampEntry {
             batch_ttl: PLACEHOLDER_BATCH_TTL_SECS,
             registered_secs_ago: view.registered_secs_ago,
             relay: view.relay.clone(),
+            stamped_chunks: view.issued_chunks,
         })
     }
 
@@ -911,6 +924,28 @@ mod tests {
         );
         assert!(expired.exists, "still on chain until evicted");
         assert_eq!(expired.batch_ttl, 0);
+    }
+
+    /// `stampedChunks` reports the chunks the issuer stamped, beside bee's
+    /// `utilization` (the fullest bucket): ten chunks in a depth-20 batch
+    /// fill one bucket slot each, not a sixteenth of the batch
+    /// (freedom-hq/pinnow#17).
+    #[test]
+    fn stamps_report_the_chunks_stamped_beside_the_fullest_bucket() {
+        let entry = StampEntry::from_view(&PostageStatusView {
+            usable: true,
+            enabled: true,
+            batch_id: format!("0x{}", hex::encode([0x44u8; 32])),
+            batch_depth: 20,
+            bucket_depth: 16,
+            issued_chunks: 10,
+            bucket_fill_max: 1,
+            ..PostageStatusView::default()
+        })
+        .unwrap();
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["stampedChunks"], 10);
+        assert_eq!(json["utilization"], 1);
     }
 
     /// `propagating` tells a client a fresh batch (wait, or just upload:
