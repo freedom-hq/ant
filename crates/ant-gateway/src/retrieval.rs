@@ -1708,7 +1708,7 @@ pub async fn upload_bzz(
 /// The uid a client supplied in the `Swarm-Tag` *request* header, if
 /// any (bee-js sends it when the caller pre-created a tag via
 /// `POST /tags`).
-fn requested_tag(headers: &HeaderMap) -> Option<u32> {
+pub(crate) fn requested_tag(headers: &HeaderMap) -> Option<u32> {
     headers
         .get(&SWARM_TAG)
         .and_then(|v| v.to_str().ok())
@@ -1721,7 +1721,7 @@ fn requested_tag(headers: &HeaderMap) -> Option<u32> {
 /// `Swarm-Tag-Uid` echo, which existing consumers (Freedom's
 /// `getUploadStatus`) already key off. Bee only sends `Swarm-Tag`; the
 /// extra header is additive and harmless.
-fn echo_tag_headers(uid: u32, resp: &mut Response) {
+pub(crate) fn echo_tag_headers(uid: u32, resp: &mut Response) {
     if let Ok(v) = HeaderValue::from_str(&uid.to_string()) {
         resp.headers_mut().insert(SWARM_TAG, v.clone());
         resp.headers_mut().insert(SWARM_TAG_UID, v);

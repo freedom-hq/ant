@@ -171,6 +171,31 @@ impl TagRegistry {
         }
     }
 
+    /// Start a `PUT /stewardship` re-upload on an existing tag: `total`
+    /// chunks, all already held by the node (`split` and `stored`), none
+    /// pushed yet. No-op for an unknown uid.
+    pub fn start_reupload(&self, uid: u32, total: u64, address: [u8; 32]) {
+        let mut inner = self.inner.lock().expect("tag registry poisoned");
+        if let Some(tag) = inner.tags.get_mut(&uid) {
+            tag.split = total;
+            tag.seen = 0;
+            tag.stored = total;
+            tag.sent = 0;
+            tag.synced = 0;
+            tag.address = Some(address);
+        }
+    }
+
+    /// Count `n` more chunks of a re-upload as pushed (`sent` and
+    /// `synced`). No-op for an unknown uid.
+    pub fn add_pushed(&self, uid: u32, n: u64) {
+        let mut inner = self.inner.lock().expect("tag registry poisoned");
+        if let Some(tag) = inner.tags.get_mut(&uid) {
+            tag.sent += n;
+            tag.synced += n;
+        }
+    }
+
     /// Snapshot a tag for `GET /tags/{uid}`.
     pub fn get(&self, uid: u32) -> Option<TagView> {
         let inner = self.inner.lock().expect("tag registry poisoned");
