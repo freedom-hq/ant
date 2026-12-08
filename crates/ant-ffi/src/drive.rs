@@ -143,6 +143,14 @@ pub(crate) struct ChainInit {
     /// don't both scan and double-register the same batch: the second
     /// waits and then sees the flag.
     batches_rediscovered: tokio::sync::Mutex<bool>,
+    /// As `batches_rediscovered`, for the batches another address created
+    /// for this account ([`Self::rediscover_paid`], #344).
+    paid_rediscovered: tokio::sync::Mutex<bool>,
+    /// Set when an `ant_storage_discover_full` paid-batch rescan failed
+    /// part-way ([`Self::paid_rescan_failed`]): the next
+    /// [`Self::rediscover_paid`] scans again even if `paid_rediscovered`
+    /// says done, as a full rescan continuing the failed one.
+    paid_redo: std::sync::atomic::AtomicBool,
     /// The background retry of a failed rediscovery
     /// ([`Self::retry_rediscovery`]): at most one per handle, however
     /// often the host re-calls `ant_start_gateway`.
@@ -248,6 +256,8 @@ impl ChainInit {
             upload,
             unverified: std::sync::Mutex::new(unverified),
             batches_rediscovered: tokio::sync::Mutex::new(false),
+            paid_rediscovered: tokio::sync::Mutex::new(false),
+            paid_redo: std::sync::atomic::AtomicBool::new(false),
             rediscovery_retry: std::sync::Mutex::new(RediscoveryRetry::default()),
             unconfirmed: std::sync::atomic::AtomicBool::new(false),
             confirm_loop: std::sync::Mutex::new(ConfirmLoop::default()),
@@ -277,6 +287,9 @@ impl ChainInit {
     ///    settlement on. Nothing is deployed or funded here: both spend
     ///    the user's funds, which only an explicit host call
     ///    ([`deploy_chequebook`]) or a storage buy may do.
+    /// 4. Register batches another address created for this account
+    ///    ([`Self::rediscover_paid`], #344). Its scan is slower, so it runs
+    ///    alongside step 1's recheck, after steps 2 and 3 have reported.
     ///
     /// Returns the chequebook this run switched settlement on for, if
     /// any; [`Self::run_reporting`] hands it over as soon as step 3
@@ -334,6 +347,7 @@ impl ChainInit {
                     .await;
             }
         };
+        let paid = self.rediscover_paid(chain, cmd_tx, data_dir);
         let follow_up = async {
             let Some(epoch) = retry else {
                 return;
@@ -359,7 +373,7 @@ impl ChainInit {
                 }
             }
         };
-        tokio::join!(recheck, follow_up);
+        tokio::join!(recheck, follow_up, paid);
     }
 
     /// Report a rediscovery that will run (`/health.walletScan` =
@@ -591,6 +605,90 @@ impl ChainInit {
             );
         }
         all_registered
+    }
+
+    /// Step 4 of [`Self::run`]: register the batches another address
+    /// created for this account (a storage provider that pays for them),
+    /// which the wallet's own transfer scan can't show (#344): the shared
+    /// [`ant_chain::discover::paid_batches`], once per handle. Its scan is
+    /// saved, so only the first pass reads the `PostageStamp` history. A
+    /// failed pass logs, and the next `ant_start_gateway` with an RPC runs
+    /// it again, continuing the saved scan. After a failed
+    /// `ant_storage_discover_full` rescan ([`Self::paid_rescan_failed`]) it
+    /// runs again even after a pass completed, as a full rescan that
+    /// continues the failed one through the client (its progress is kept
+    /// in memory, not saved over the scan). Returns whether it is complete for
+    /// this handle.
+    async fn rediscover_paid(
+        &self,
+        chain: &ant_chain::ChainClient,
+        cmd_tx: &mpsc::Sender<ControlCommand>,
+        data_dir: &std::path::Path,
+    ) -> bool {
+        let mut done = self.paid_rediscovered.lock().await;
+        let redo = self
+            .paid_redo
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if *done && !redo {
+            return true;
+        }
+        // A redo whose pass fails stays owed to the next start.
+        *done = false;
+        // A redo continues the failed full rescan as a full rescan: it kept
+        // what it read in memory, all of it verified, and reads the rest
+        // through the client too, not from the unverified source a full
+        // rescan is the way back from.
+        let found = match ant_chain::discover::paid_batches(
+            chain,
+            ant_chain::GNOSIS_POSTAGE_STAMP,
+            &self.upload.batch_owner,
+            data_dir,
+            redo,
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                if redo {
+                    self.paid_redo
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                tracing::warn!(
+                    target: "ant-ffi",
+                    "scan for batches another address paid for failed: {e}; the next gateway \
+                     start tries again",
+                );
+                return false;
+            }
+        };
+        *done = self.register_found(cmd_tx, found).await;
+        *done
+    }
+
+    /// `ant_storage_discover_full`'s paid-batch rescan failed part-way:
+    /// mark step 4 owed again, so the next `ant_start_gateway`'s chain
+    /// init runs [`Self::rediscover_paid`] again as a full rescan that
+    /// continues the failed one, instead of leaving it to the next app
+    /// launch. A pass in
+    /// flight holds `paid_rediscovered`'s lock, so this sets `paid_redo`
+    /// instead of waiting for it: the discover call never waits, and even
+    /// a pass that had already finished before the rescan failed doesn't
+    /// leave the handle marked done, so the failed rescan is retried. (A
+    /// failed full rescan leaves the saved scan as it was and keeps what
+    /// it read in memory for that retry to continue.)
+    pub(crate) fn paid_rescan_failed(&self) {
+        self.paid_redo
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `ant_storage_discover_full`'s paid-batch rescan completed: a redo
+    /// an earlier failed one left owed ([`Self::paid_rescan_failed`]) is
+    /// no longer needed, since the saved scan is complete now and the
+    /// rescan registered what it found. A routine pass still runs once
+    /// per handle as before.
+    pub(crate) fn paid_rescan_done(&self) {
+        self.paid_redo
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Register the batches in `found` this handle doesn't hold yet.
@@ -1464,6 +1562,11 @@ async fn owned_batches(
 /// whole transfer history again and replaces it: the way back from a
 /// saved scan an RPC once answered incompletely, which nothing automatic
 /// revisits. Hosts call the plain form at every start, so it stays cheap.
+/// The full form also reads the batches another address created for this
+/// account again ([`ant_chain::discover::paid_batches`], #344), which the
+/// gateway's chain init otherwise finds in the background; when only that
+/// scan fails, the answer carries `"paid_scan_error"` instead of failing
+/// ([`register_paid_for_discover`]).
 ///
 /// A plain discover that read part of the history only from the
 /// unverified source ([`crate::ant_set_unverified_logs_rpc`]) starts the
@@ -1510,15 +1613,112 @@ pub(crate) fn storage_discover(
                 ensure_settlement_best_effort(&cmd_tx, &chain, secret, &data_dir, eth).await;
             sync_gateway_chequebook(&h.gateway_chequebook, &eth, chequebook);
         }
+        // An explicit search of the whole history also reads the batches
+        // another address created for this account again (#344); the plain
+        // discover leaves them to the gateway's background pass.
+        let paid_error = if full_rescan {
+            let error = register_paid_for_discover(
+                &cmd_tx,
+                &chain,
+                &eth,
+                &data_dir,
+                &found,
+                &mut registered,
+            )
+            .await?;
+            if error.is_some() {
+                h.chain_init.paid_rescan_failed();
+            } else {
+                h.chain_init.paid_rescan_done();
+            }
+            error
+        } else {
+            None
+        };
         let status = postage_status_json(&cmd_tx).await?;
-        // `status` is already a JSON document; splice it in raw.
-        Ok(format!(
-            "{{\"registered\":{},\"status\":{}}}",
-            serde_json::to_string(&registered)
-                .map_err(|e| DriveError::Op(format!("encode: {e}")))?,
-            status,
-        ))
+        discover_json(&registered, &status, paid_error.as_deref())
     })
+}
+
+/// `ant_storage_discover_full`'s pass over the batches another address
+/// created for this account (#344): registers the ones `found` (the
+/// wallet's own) doesn't hold, appending their ids to `registered`. They
+/// don't switch settlement on: a provider's batch uploads through its
+/// relay. A failed scan doesn't fail the call, since the wallet's own
+/// batches are already registered by then (and settlement maybe switched
+/// on): it is returned, for `paid_scan_error`; its progress is kept in
+/// memory (not saved over the saved scan) and the caller marks the
+/// handle's step 4 owed again ([`ChainInit::paid_rescan_failed`]), so the
+/// next `ant_start_gateway` continues the rescan, verified. A failed registration fails
+/// the call, as for the wallet's own batches.
+#[cfg(feature = "chain")]
+async fn register_paid_for_discover(
+    cmd_tx: &mpsc::Sender<ControlCommand>,
+    chain: &ant_chain::ChainClient,
+    eth: &[u8; 20],
+    data_dir: &std::path::Path,
+    found: &[ant_chain::discover::DiscoveredBatch],
+    registered: &mut Vec<String>,
+) -> Result<Option<String>, DriveError> {
+    let paid = match ant_chain::discover::paid_batches(
+        chain,
+        ant_chain::GNOSIS_POSTAGE_STAMP,
+        eth,
+        data_dir,
+        true,
+    )
+    .await
+    {
+        Ok(paid) => paid,
+        Err(e) => {
+            tracing::warn!(
+                target: "ant-ffi",
+                "scan for batches another address paid for failed: {e}; returning the wallet's \
+                 own batches",
+            );
+            return Ok(Some(e.to_string()));
+        }
+    };
+    for b in paid
+        .iter()
+        .filter(|b| !found.iter().any(|f| f.batch_id == b.batch_id))
+    {
+        register_batch(
+            cmd_tx,
+            b.batch_id,
+            b.depth,
+            b.bucket_depth,
+            b.immutable,
+            None,
+        )
+        .await?;
+        registered.push(format!("0x{}", hex::encode(b.batch_id)));
+    }
+    Ok(None)
+}
+
+/// `ant_storage_discover`'s answer: `{"registered":[...],"status":<plan>}`,
+/// plus `"paid_scan_error"` when the full form's scan for batches another
+/// address paid for failed. `status` is already a JSON document, spliced
+/// in raw.
+#[cfg(feature = "chain")]
+fn discover_json(
+    registered: &[String],
+    status: &str,
+    paid_error: Option<&str>,
+) -> Result<String, DriveError> {
+    let encode = |e: serde_json::Error| DriveError::Op(format!("encode: {e}"));
+    let mut out = format!(
+        "{{\"registered\":{},\"status\":{}",
+        serde_json::to_string(registered).map_err(encode)?,
+        status,
+    );
+    if let Some(error) = paid_error {
+        out.push_str(",\"paid_scan_error\":");
+        out.push_str(&serde_json::to_string(error).map_err(encode)?);
+    }
+    out.push('}');
+    Ok(out)
 }
 
 /// Mark `h`'s rediscovery unconfirmed and confirm it in the background
@@ -3882,7 +4082,7 @@ fn unexpected(ack: &ControlAck) -> DriveError {
 
 #[cfg(all(test, feature = "chain"))]
 mod chain_tests {
-    use super::resolve_or_deploy_chequebook;
+    use super::{discover_json, register_paid_for_discover, resolve_or_deploy_chequebook};
     use ant_chain::{ChainClient, ChainTransport};
     use serde_json::json;
     use std::sync::Mutex;
@@ -4806,6 +5006,38 @@ mod chain_tests {
         (wallet, eth)
     }
 
+    /// `ant_storage_discover_full`'s scan for batches another address paid
+    /// for failing (here, an RPC that can't be reached) doesn't fail the
+    /// call: the wallet's own batches, registered before it, stay in the
+    /// answer, and the failure rides along as `paid_scan_error`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_paid_scan_keeps_the_wallets_own_batches() {
+        let (_, eth) = node_wallet();
+        let dir = scratch("discover-paid-fails");
+        let (tx, log) = fake_node();
+        let down = ChainClient::new("http://127.0.0.1:1");
+        let mut registered = vec![format!("0x{}", "11".repeat(32))];
+
+        let error = register_paid_for_discover(&tx, &down, &eth, &dir, &[], &mut registered)
+            .await
+            .unwrap()
+            .expect("the scan failed");
+        assert_eq!(registered.len(), 1);
+        assert_eq!(log.lock().unwrap().registered, Vec::<[u8; 32]>::new());
+
+        let answer: serde_json::Value = serde_json::from_str(
+            &discover_json(&registered, r#"{"plans":[]}"#, Some(&error)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(answer["registered"], json!(registered));
+        assert_eq!(answer["status"], json!({"plans": []}));
+        assert_eq!(answer["paid_scan_error"], json!(error));
+        let clean: serde_json::Value =
+            serde_json::from_str(&discover_json(&registered, "{}", None).unwrap()).unwrap();
+        assert!(clean.get("paid_scan_error").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A corrupt `chequebook.json` no longer disables settlement for
     /// good: the chequebook is found on-chain, the record rewritten, and
     /// settlement switched on. Adopt-only mode, so nothing is spent.
@@ -5588,6 +5820,126 @@ mod chain_tests {
         assert_eq!(script.seen("eth_getLogs"), scans, "no rescan on restart");
         assert_eq!(node.lock().unwrap().registered, vec![lost]);
         assert_eq!(node.lock().unwrap().enabled, vec![CANDIDATE]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Chain init's step 4 registers a batch another address created for
+    /// this account (#344), which none of the wallet's own transfers
+    /// shows, and only once per handle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chain_init_registers_batches_another_address_paid_for() {
+        struct PaidScript {
+            owner: [u8; 20],
+            paid: [u8; 32],
+            logs: std::sync::atomic::AtomicUsize,
+        }
+        impl ChainTransport for PaidScript {
+            fn serve(&self, request_json: &str) -> Option<String> {
+                let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
+                let head = ant_chain::discover::GNOSIS_POSTAGE_DEPLOY_BLOCK + 5_000;
+                let result = match req["method"].as_str().unwrap() {
+                    "eth_chainId" => json!("0x64"),
+                    "eth_blockNumber" => json!(format!("0x{head:x}")),
+                    "eth_getLogs" => {
+                        self.logs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let data: String = [
+                            word_hex(&[1]),
+                            word_hex(&[2]),
+                            word_hex(&self.owner),
+                            word_hex(&[20]),
+                            word_hex(&[16]),
+                            word_hex(&[0]),
+                        ]
+                        .iter()
+                        .map(|w| w[2..].to_string())
+                        .collect();
+                        json!([{
+                            "address": ant_chain::GNOSIS_POSTAGE_STAMP,
+                            "topics": [
+                                format!("0x{}", hex::encode(ant_chain::tx::batch_created_event_topic())),
+                                word_hex(&self.paid),
+                            ],
+                            "data": format!("0x{data}"),
+                            "transactionHash": format!("0x{}", "ab".repeat(32)),
+                            "blockNumber": format!(
+                                "0x{:x}",
+                                ant_chain::discover::GNOSIS_POSTAGE_DEPLOY_BLOCK + 100
+                            ),
+                        }])
+                    }
+                    "eth_call" => {
+                        let data = req["params"][0]["data"].as_str().unwrap();
+                        json!(match &data[0..10] {
+                            "0x2182ddb1" => word_hex(&self.owner), // batchOwner
+                            "0x44beae8e" => word_hex(&[20]),       // batchDepth
+                            "0x32ac57dd" => word_hex(&[16]),       // bucketDepth
+                            "0xd968f44b" => word_hex(&[0]),        // immutableFlag
+                            "0xd71ba7c4" => word_hex(&[42]),       // remainingBalance
+                            other => panic!("unscripted eth_call {other}"),
+                        })
+                    }
+                    other => panic!("unscripted method {other}"),
+                };
+                Some(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string())
+            }
+        }
+
+        let (_, eth) = node_wallet();
+        let dir = scratch("chain-init-paid");
+        let postage = dir.join("postage");
+        std::fs::create_dir_all(&postage).unwrap();
+        let upload = std::sync::Arc::new(ant_p2p::UploadRuntime {
+            issuers: Mutex::new(std::collections::HashMap::new()),
+            stamp_key: NODE_KEY,
+            batch_owner: eth,
+            postage_dir: postage,
+        });
+        let init = super::ChainInit::new(upload);
+        let paid = [0xd1u8; 32];
+        let script = std::sync::Arc::new(PaidScript {
+            owner: eth,
+            paid,
+            logs: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let chain = ChainClient::new("http://127.0.0.1:1").with_transport(Some(script.clone()));
+        let (cmd_tx, node) = fake_node();
+
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        assert_eq!(node.lock().unwrap().registered, vec![paid]);
+        let logs = script.logs.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(logs, 1);
+
+        // Once per handle: a gateway restart doesn't scan again.
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        assert_eq!(script.logs.load(std::sync::atomic::Ordering::SeqCst), logs);
+        assert_eq!(node.lock().unwrap().registered, vec![paid]);
+
+        // R2-M1: a failed `ant_storage_discover_full` rescan doesn't wait
+        // for a pass in flight (it holds the flag's lock) ...
+        {
+            let _in_flight = init.paid_rediscovered.lock().await;
+            init.paid_rescan_failed();
+        }
+        // ... and makes the next gateway start scan again, once.
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        let rescanned = script.logs.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(rescanned > logs);
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        assert_eq!(
+            script.logs.load(std::sync::atomic::Ordering::SeqCst),
+            rescanned
+        );
+
+        // R4-M1: a later `ant_storage_discover_full` rescan that completes
+        // clears the redo a failed one left owed: the next start doesn't
+        // read the history again.
+        init.paid_rescan_failed();
+        init.paid_rescan_done();
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        assert_eq!(
+            script.logs.load(std::sync::atomic::Ordering::SeqCst),
+            rescanned
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

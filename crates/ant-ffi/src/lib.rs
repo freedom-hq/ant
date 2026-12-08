@@ -3187,8 +3187,17 @@ pub unsafe extern "C" fn ant_storage_discover(
 /// scan never revisits. As slow as the first scan behind a range-capped
 /// RPC (minutes), so don't call it at every start. It reads through the
 /// transport only, never from [`ant_set_unverified_logs_rpc`]'s
-/// unverified source: the scan it replaces may be confirmed. Same return
-/// value. Requires the `chain` build feature.
+/// unverified source: the scan it replaces may be confirmed. It also reads
+/// the batches another address created for this account again (#344;
+/// `ant_start_gateway` finds them in the background otherwise), through
+/// the transport only as well, so a batch an unverified source left out
+/// is found; a background pass of that scan steps aside for it rather
+/// than making this call wait. Same return value, plus
+/// `"paid_scan_error":"..."` when only that second scan failed: the
+/// wallet's own plans are registered and listed anyway, and the next
+/// [`ant_start_gateway`] continues the scan where it stopped (even if the
+/// gateway's own pass of it had completed), so a host need not retry this
+/// call. Requires the `chain` build feature.
 ///
 /// # Safety
 ///
