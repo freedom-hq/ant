@@ -1515,7 +1515,9 @@ async fn owned_batches(
 /// revisits. Hosts call the plain form at every start, so it stays cheap.
 /// The full form also reads the batches another address created for this
 /// account again ([`ant_chain::discover::paid_batches`], #344), which the
-/// gateway's chain init otherwise finds in the background.
+/// gateway's chain init otherwise finds in the background; when only that
+/// scan fails, the answer carries `"paid_scan_error"` instead of failing
+/// ([`register_paid_for_discover`]).
 ///
 /// A plain discover that read part of the history only from the
 /// unverified source ([`crate::ant_set_unverified_logs_rpc`]) starts the
@@ -1564,43 +1566,95 @@ pub(crate) fn storage_discover(
         }
         // An explicit search of the whole history also reads the batches
         // another address created for this account again (#344); the plain
-        // discover leaves them to the gateway's background pass. They don't
-        // switch settlement on: a provider's batch uploads through its relay.
-        if full_rescan {
-            let paid = ant_chain::discover::paid_batches(
-                &chain,
-                ant_chain::GNOSIS_POSTAGE_STAMP,
-                &eth,
-                &data_dir,
-                true,
-            )
-            .await
-            .map_err(|e| DriveError::Op(format!("search the chain for your storage: {e}")))?;
-            for b in paid
-                .iter()
-                .filter(|b| !found.iter().any(|f| f.batch_id == b.batch_id))
-            {
-                register_batch(
-                    &cmd_tx,
-                    b.batch_id,
-                    b.depth,
-                    b.bucket_depth,
-                    b.immutable,
-                    None,
-                )
-                .await?;
-                registered.push(format!("0x{}", hex::encode(b.batch_id)));
-            }
-        }
+        // discover leaves them to the gateway's background pass.
+        let paid_error = if full_rescan {
+            register_paid_for_discover(&cmd_tx, &chain, &eth, &data_dir, &found, &mut registered)
+                .await?
+        } else {
+            None
+        };
         let status = postage_status_json(&cmd_tx).await?;
-        // `status` is already a JSON document; splice it in raw.
-        Ok(format!(
-            "{{\"registered\":{},\"status\":{}}}",
-            serde_json::to_string(&registered)
-                .map_err(|e| DriveError::Op(format!("encode: {e}")))?,
-            status,
-        ))
+        discover_json(&registered, &status, paid_error.as_deref())
     })
+}
+
+/// `ant_storage_discover_full`'s pass over the batches another address
+/// created for this account (#344): registers the ones `found` (the
+/// wallet's own) doesn't hold, appending their ids to `registered`. They
+/// don't switch settlement on: a provider's batch uploads through its
+/// relay. A failed scan doesn't fail the call, since the wallet's own
+/// batches are already registered by then (and settlement maybe switched
+/// on): it is returned, for `paid_scan_error`, and its progress is saved
+/// for the gateway's next background pass. A failed registration fails
+/// the call, as for the wallet's own batches.
+#[cfg(feature = "chain")]
+async fn register_paid_for_discover(
+    cmd_tx: &mpsc::Sender<ControlCommand>,
+    chain: &ant_chain::ChainClient,
+    eth: &[u8; 20],
+    data_dir: &std::path::Path,
+    found: &[ant_chain::discover::DiscoveredBatch],
+    registered: &mut Vec<String>,
+) -> Result<Option<String>, DriveError> {
+    let paid = match ant_chain::discover::paid_batches(
+        chain,
+        ant_chain::GNOSIS_POSTAGE_STAMP,
+        eth,
+        data_dir,
+        true,
+    )
+    .await
+    {
+        Ok(paid) => paid,
+        Err(e) => {
+            tracing::warn!(
+                target: "ant-ffi",
+                "scan for batches another address paid for failed: {e}; returning the wallet's \
+                 own batches",
+            );
+            return Ok(Some(e.to_string()));
+        }
+    };
+    for b in paid
+        .iter()
+        .filter(|b| !found.iter().any(|f| f.batch_id == b.batch_id))
+    {
+        register_batch(
+            cmd_tx,
+            b.batch_id,
+            b.depth,
+            b.bucket_depth,
+            b.immutable,
+            None,
+        )
+        .await?;
+        registered.push(format!("0x{}", hex::encode(b.batch_id)));
+    }
+    Ok(None)
+}
+
+/// `ant_storage_discover`'s answer: `{"registered":[...],"status":<plan>}`,
+/// plus `"paid_scan_error"` when the full form's scan for batches another
+/// address paid for failed. `status` is already a JSON document, spliced
+/// in raw.
+#[cfg(feature = "chain")]
+fn discover_json(
+    registered: &[String],
+    status: &str,
+    paid_error: Option<&str>,
+) -> Result<String, DriveError> {
+    let encode = |e: serde_json::Error| DriveError::Op(format!("encode: {e}"));
+    let mut out = format!(
+        "{{\"registered\":{},\"status\":{}",
+        serde_json::to_string(registered).map_err(encode)?,
+        status,
+    );
+    if let Some(error) = paid_error {
+        out.push_str(",\"paid_scan_error\":");
+        out.push_str(&serde_json::to_string(error).map_err(encode)?);
+    }
+    out.push('}');
+    Ok(out)
 }
 
 /// Mark `h`'s rediscovery unconfirmed and confirm it in the background
@@ -3964,7 +4018,7 @@ fn unexpected(ack: &ControlAck) -> DriveError {
 
 #[cfg(all(test, feature = "chain"))]
 mod chain_tests {
-    use super::resolve_or_deploy_chequebook;
+    use super::{discover_json, register_paid_for_discover, resolve_or_deploy_chequebook};
     use ant_chain::{ChainClient, ChainTransport};
     use serde_json::json;
     use std::sync::Mutex;
@@ -4886,6 +4940,38 @@ mod chain_tests {
         let wallet = ant_chain::tx::Wallet::new(NODE_KEY, crate::GNOSIS_CHAIN_ID).unwrap();
         let eth = *wallet.address();
         (wallet, eth)
+    }
+
+    /// `ant_storage_discover_full`'s scan for batches another address paid
+    /// for failing (here, an RPC that can't be reached) doesn't fail the
+    /// call: the wallet's own batches, registered before it, stay in the
+    /// answer, and the failure rides along as `paid_scan_error`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_paid_scan_keeps_the_wallets_own_batches() {
+        let (_, eth) = node_wallet();
+        let dir = scratch("discover-paid-fails");
+        let (tx, log) = fake_node();
+        let down = ChainClient::new("http://127.0.0.1:1");
+        let mut registered = vec![format!("0x{}", "11".repeat(32))];
+
+        let error = register_paid_for_discover(&tx, &down, &eth, &dir, &[], &mut registered)
+            .await
+            .unwrap()
+            .expect("the scan failed");
+        assert_eq!(registered.len(), 1);
+        assert_eq!(log.lock().unwrap().registered, Vec::<[u8; 32]>::new());
+
+        let answer: serde_json::Value = serde_json::from_str(
+            &discover_json(&registered, r#"{"plans":[]}"#, Some(&error)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(answer["registered"], json!(registered));
+        assert_eq!(answer["status"], json!({"plans": []}));
+        assert_eq!(answer["paid_scan_error"], json!(error));
+        let clean: serde_json::Value =
+            serde_json::from_str(&discover_json(&registered, "{}", None).unwrap()).unwrap();
+        assert!(clean.get("paid_scan_error").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A corrupt `chequebook.json` no longer disables settlement for

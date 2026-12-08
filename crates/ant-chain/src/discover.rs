@@ -1961,11 +1961,13 @@ fn batch_created_owner(data: &[u8]) -> Option<[u8; 20]> {
 /// 15 s and when it fails, so a first pass cut short resumes. With
 /// `full_rescan` it reads the history again from the deploy block.
 ///
-/// The logs are read from the client's unverified source when it has one
-/// ([`ChainClient::with_unverified_logs`]): that is what it is for, and a
-/// source that leaves a log out costs only this discovery, while one that
-/// makes one up is caught below. While it fails, the scan reads on through
-/// `client`. Every candidate is then checked through `client`, on every
+/// A routine pass reads the logs from the client's unverified source when
+/// it has one ([`ChainClient::with_unverified_logs`]): that is what it is
+/// for, and a source that leaves a log out costs only this discovery, while
+/// one that makes one up is caught below. While it fails, the scan reads on
+/// through `client`. A full rescan reads through `client` only, as the
+/// transfer scan's does: it is the way back from a source that left a log
+/// out below the reorg tail, which no routine pass reads again. Every candidate is then checked through `client`, on every
 /// pass: still owned by `owner` (owners never change) and not expired.
 /// One read as expired or not owned is dropped from the saved scan (an
 /// expired batch can't be topped up again); one whose read failed fails
@@ -1974,6 +1976,13 @@ fn batch_created_owner(data: &[u8]) -> Option<[u8; 20]> {
 /// Slower than the wallet's own rediscovery and not needed for it: both
 /// entry points run it afterwards, in the background, so `chainReady` and
 /// `/health.walletScan` never wait on it. Shared by `antd` and `ant-ffi`.
+///
+/// Passes run one at a time in this process. A full rescan for the same
+/// `data_dir` and `owner` doesn't wait out a routine pass that is reading
+/// logs (a first pass behind a capped RPC takes minutes, and the rescan
+/// reads the same history again): the routine pass saves its progress and
+/// steps aside, and once the rescan is done it runs again, reading only
+/// what the rescan left (the reorg tail and the blocks since).
 pub async fn paid_batches(
     client: &ChainClient,
     postage_contract: &str,
@@ -1981,10 +1990,95 @@ pub async fn paid_batches(
     data_dir: &std::path::Path,
     full_rescan: bool,
 ) -> Result<Vec<DiscoveredBatch>, RpcError> {
-    // One pass at a time in this process: an explicit full rescan that
-    // lands during the background pass waits for it.
-    static PAID_SCANS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _scanning = PAID_SCANS.lock().await;
+    let key = (data_dir.to_path_buf(), *owner);
+    loop {
+        let _scanning = if full_rescan {
+            let _waiting = FullPaidRescanWaiting::register(key.clone());
+            PAID_SCANS.lock().await
+        } else {
+            PAID_SCANS.lock().await
+        };
+        let preempt = (!full_rescan).then_some(&key);
+        if let Some(found) = paid_pass(
+            client,
+            postage_contract,
+            owner,
+            data_dir,
+            full_rescan,
+            preempt,
+        )
+        .await?
+        {
+            return Ok(found);
+        }
+        // A full rescan for this scan is queued: `PAID_SCANS` is fair, so
+        // it runs before this pass gets the lock again.
+    }
+}
+
+/// One pass at a time in this process ([`paid_batches`]).
+static PAID_SCANS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The `(data_dir, owner)` scans a full rescan is waiting to run on, and
+/// the signal a routine pass on one of them watches to step aside.
+static FULL_PAID_RESCANS_WAITING: std::sync::Mutex<Vec<(std::path::PathBuf, [u8; 20])>> =
+    std::sync::Mutex::new(Vec::new());
+static FULL_PAID_RESCAN_QUEUED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A full rescan's place in [`FULL_PAID_RESCANS_WAITING`], from before it
+/// asks for [`PAID_SCANS`] until it holds it (or gives up).
+struct FullPaidRescanWaiting((std::path::PathBuf, [u8; 20]));
+
+impl FullPaidRescanWaiting {
+    fn register(key: (std::path::PathBuf, [u8; 20])) -> Self {
+        FULL_PAID_RESCANS_WAITING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(key.clone());
+        FULL_PAID_RESCAN_QUEUED.notify_waiters();
+        Self(key)
+    }
+}
+
+impl Drop for FullPaidRescanWaiting {
+    fn drop(&mut self) {
+        let mut waiting = FULL_PAID_RESCANS_WAITING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = waiting.iter().position(|k| *k == self.0) {
+            waiting.swap_remove(i);
+        }
+    }
+}
+
+/// Resolves once a full rescan is waiting for the scan `key`.
+async fn full_paid_rescan_queued(key: &(std::path::PathBuf, [u8; 20])) {
+    loop {
+        let queued = FULL_PAID_RESCAN_QUEUED.notified();
+        tokio::pin!(queued);
+        queued.as_mut().enable();
+        if FULL_PAID_RESCANS_WAITING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(key)
+        {
+            return;
+        }
+        queued.await;
+    }
+}
+
+/// One pass of [`paid_batches`], under [`PAID_SCANS`]. `None` when it
+/// stepped aside for a full rescan of `preempt` before it had read the
+/// logs, having saved its progress.
+async fn paid_pass(
+    client: &ChainClient,
+    postage_contract: &str,
+    owner: &[u8; 20],
+    data_dir: &std::path::Path,
+    full_rescan: bool,
+    preempt: Option<&(std::path::PathBuf, [u8; 20])>,
+) -> Result<Option<Vec<DiscoveredBatch>>, RpcError> {
     let contract = parse_addr(postage_contract).ok_or_else(|| {
         RpcError::Decode(format!("bad postage contract address {postage_contract}"))
     })?;
@@ -2049,9 +2143,13 @@ pub async fn paid_batches(
             saved_at = std::time::Instant::now();
         }
     };
-    if from <= head {
+    let read = async {
+        if from > head {
+            return Ok(());
+        }
         let mut next = from;
-        if let Some(unverified) = client.unverified_logs() {
+        // A full rescan reads through `client` only: see above.
+        if let Some(unverified) = client.unverified_logs().filter(|_| !full_rescan) {
             let read = unverified
                 .scan_logs_with(
                     postage_contract,
@@ -2079,7 +2177,7 @@ pub async fn paid_batches(
             }
         }
         if next <= head {
-            let read = client
+            client
                 .scan_logs_with(
                     postage_contract,
                     &topics,
@@ -2090,14 +2188,34 @@ pub async fn paid_batches(
                     &mut LogPace::new(),
                     |end, logs| take(&mut scan, end, logs),
                 )
-                .await;
-            if let Err(e) = read {
-                persist_paid_scan(data_dir, &scan);
-                return Err(e);
-            }
+                .await?;
+        }
+        Ok(())
+    };
+    let stepped_aside = async {
+        match preempt {
+            Some(key) => full_paid_rescan_queued(key).await,
+            None => std::future::pending().await,
+        }
+    };
+    // `scan` holds every window read so far, whichever branch ends this.
+    let read = tokio::select! {
+        read = read => Some(read),
+        () = stepped_aside => None,
+    };
+    persist_paid_scan(data_dir, &scan);
+    match read {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(e),
+        None => {
+            tracing::info!(
+                target: "ant_chain",
+                scanned_through = scan.scanned_through,
+                "paid-batch scan steps aside for a full rescan; it goes on afterwards",
+            );
+            return Ok(None);
         }
     }
-    persist_paid_scan(data_dir, &scan);
 
     // Check every candidate: a log says who the batch was made for, the
     // chain says whether it still is and whether it is still funded.
@@ -2145,7 +2263,7 @@ pub async fn paid_batches(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "paid-batch scan up to date",
     );
-    Ok(found)
+    Ok(Some(found))
 }
 
 /// The SWAP chequebook `scan`'s wallet deployed. Every funded chequebook
@@ -5106,6 +5224,10 @@ mod tests {
         fail_after: Mutex<Option<usize>>,
         /// Answer `eth_getLogs` with an error, always.
         no_logs: bool,
+        /// Hold the next `eth_getLogs` until this is released, signalling
+        /// `getting_logs` once it is held.
+        hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        getting_logs: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     }
 
     impl PaidChain {
@@ -5194,6 +5316,13 @@ mod tests {
                     }
                     self.ranges.lock().unwrap().push((from, to));
                     self.topics.lock().unwrap().push(filter["topics"].clone());
+                    let hold = self.hold.lock().unwrap().take();
+                    if let Some(hold) = hold {
+                        if let Some(held) = self.getting_logs.lock().unwrap().take() {
+                            held.send(()).unwrap();
+                        }
+                        let _ = hold.recv();
+                    }
                     let logs: Vec<_> = self
                         .created
                         .lock()
@@ -5435,5 +5564,92 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// A full rescan reads the logs through the verified route only: the
+    /// way back from an unverified source that left a log out below the
+    /// reorg tail, which every routine pass trusts again.
+    #[tokio::test]
+    async fn a_full_paid_rescan_skips_the_unverified_source() {
+        let dir = scratch_dir("paid-full-verified");
+        let verified = std::sync::Arc::new(PaidChain::new(HEAD));
+        verified.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 10, PAID_BATCH, NODE_EOA, 42);
+        // Lagging: it answers `[]` for the batch's block.
+        let lagging = std::sync::Arc::new(PaidChain::new(HEAD));
+        let client = paid_client(&verified).with_unverified_logs_client(Some(
+            ChainClient::new("http://127.0.0.1:1").with_transport(Some(lagging.clone())),
+        ));
+
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap();
+        assert!(found.is_empty(), "a routine pass trusts the source");
+        assert!(verified.ranges.lock().unwrap().is_empty());
+
+        lagging.ranges.lock().unwrap().clear();
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            vec![PAID_BATCH]
+        );
+        assert!(lagging.ranges.lock().unwrap().is_empty());
+        assert_eq!(
+            verified.ranges.lock().unwrap().clone(),
+            vec![(GNOSIS_POSTAGE_DEPLOY_BLOCK, HEAD)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full rescan doesn't wait out a routine pass that is reading logs
+    /// (a first pass behind a slow RPC): the routine pass saves its
+    /// progress and steps aside, then runs again after it over the tail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_routine_paid_pass_steps_aside_for_a_full_rescan() {
+        let dir = scratch_dir("paid-step-aside");
+        let chain = std::sync::Arc::new(PaidChain::new(HEAD));
+        chain.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 10, PAID_BATCH, NODE_EOA, 42);
+        let (release, hold) = std::sync::mpsc::channel();
+        let (held_tx, held) = std::sync::mpsc::channel();
+        *chain.hold.lock().unwrap() = Some(hold);
+        *chain.getting_logs.lock().unwrap() = Some(held_tx);
+        let client = paid_client(&chain);
+
+        let routine = tokio::spawn({
+            let (client, dir) = (client.clone(), dir.clone());
+            async move {
+                paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false).await
+            }
+        });
+        tokio::task::spawn_blocking(move || held.recv().unwrap())
+            .await
+            .unwrap();
+
+        // The routine pass hangs in its first `eth_getLogs`; the full
+        // rescan goes ahead anyway.
+        let found = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true),
+        )
+        .await
+        .expect("the full rescan waited for the routine pass")
+        .unwrap();
+        assert_eq!(found.len(), 1);
+
+        chain.ranges.lock().unwrap().clear();
+        release.send(()).unwrap();
+        let found = tokio::time::timeout(std::time::Duration::from_secs(10), routine)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            chain.ranges.lock().unwrap().clone(),
+            vec![(HEAD - RESCAN_TAIL + 1, HEAD)],
+            "after the rescan, the routine pass reads only the tail"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

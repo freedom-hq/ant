@@ -417,7 +417,9 @@ struct Opt {
     /// the head), a postage batch bought in it isn't rediscovered until
     /// this flag is passed. As slow as a first start behind a
     /// range-capped log RPC; it reads through the logs RPC only, never
-    /// `--gnosis-unverified-logs-rpc-url`. (Before deploying a
+    /// `--gnosis-unverified-logs-rpc-url`. The scan for batches another
+    /// address created for the node (#344) reads its history again too,
+    /// also through the logs RPC only. (Before deploying a
     /// chequebook, `antd` confirms "none" on its own by reading again
     /// every block no full pass has confirmed yet.)
     #[arg(long, default_value_t = false)]

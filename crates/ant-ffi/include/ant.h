@@ -936,7 +936,14 @@ char *ant_storage_discover(const AntHandle *handle,
  * slow as the first scan behind a range-capped RPC (minutes), so don't
  * call it at every start. It reads through the transport only, never
  * from ant_set_unverified_logs_rpc's unverified source: the scan it
- * replaces may be confirmed. Same return value; requires `chain`.
+ * replaces may be confirmed. It also reads the batches another address
+ * created for this account again (#344; ant_start_gateway finds them in
+ * the background otherwise), through the transport only as well; a
+ * background pass of that scan steps aside for it rather than making
+ * this call wait. Same return value, plus "paid_scan_error":"..." when
+ * only that second scan failed: the account's own plans are registered
+ * and listed anyway, and the gateway's next background pass continues
+ * the scan. Requires `chain`.
  */
 char *ant_storage_discover_full(const AntHandle *handle,
                                 const char *gnosis_rpc,

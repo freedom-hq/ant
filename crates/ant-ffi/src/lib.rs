@@ -3189,10 +3189,14 @@ pub unsafe extern "C" fn ant_storage_discover(
 /// transport only, never from [`ant_set_unverified_logs_rpc`]'s
 /// unverified source: the scan it replaces may be confirmed. It also reads
 /// the batches another address created for this account again (#344;
-/// `ant_start_gateway` finds them in the background otherwise): those logs
-/// may come from the unverified source, since every batch they name is
-/// checked through the transport. Same return value. Requires the `chain`
-/// build feature.
+/// `ant_start_gateway` finds them in the background otherwise), through
+/// the transport only as well, so a batch an unverified source left out
+/// is found; a background pass of that scan steps aside for it rather
+/// than making this call wait. Same return value, plus
+/// `"paid_scan_error":"..."` when only that second scan failed: the
+/// wallet's own plans are registered and listed anyway, and the gateway's
+/// next background pass continues the scan. Requires the `chain` build
+/// feature.
 ///
 /// # Safety
 ///
