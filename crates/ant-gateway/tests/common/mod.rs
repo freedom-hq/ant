@@ -1364,27 +1364,6 @@ async fn handle_command(fetcher: &DirFetcher, cmd: ControlCommand) {
             };
             let _ = ack.send(ControlAck::Retrievable { retrievable });
         }
-        // Stewardship re-upload: the fixture has no network to push to;
-        // traversing + re-reading the fixture store is the closest
-        // no-op analogue, and it keeps the success/failure split real
-        // (missing content still errors like the production handler).
-        ControlCommand::StewardshipPut { reference, ack, .. } => {
-            let reply = match ant_retrieval::traverse_chunk_addresses(
-                fetcher,
-                reference,
-                DEFAULT_MAX_FILE_BYTES,
-            )
-            .await
-            {
-                Ok(addrs) => ControlAck::Ok {
-                    message: format!("re-uploaded {} chunks (test fixture)", addrs.len()),
-                },
-                Err(e) => ControlAck::Error {
-                    message: format!("re-upload traversal failed: {e}"),
-                },
-            };
-            let _ = ack.send(reply);
-        }
         ControlCommand::VerifyChunksPresent {
             addresses,
             probes: _,

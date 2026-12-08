@@ -146,6 +146,7 @@ use crate::retrieval::{
     batch_use, bee_push_command, fetch_raw_chunk, parse_cache_header, presigned_stamp_covers,
     BatchUse, RawChunk, CHUNK_PUSH_TIMEOUT, CHUNK_REQUEST_TIMEOUT,
 };
+use crate::tags::TagClaimError;
 
 /// Bee's `websocket.CloseUnsupportedData`.
 const CLOSE_UNSUPPORTED: u16 = 1003;
@@ -301,16 +302,21 @@ fn legacy_handshake(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    if let Some(uid) = tag {
-        if handle.tags.get(uid).is_none() {
-            return json_error(StatusCode::NOT_FOUND, "tag not found");
+    // Held for the session: a `PUT /stewardship` re-upload resets the
+    // tag's counters, so it can't run on a tag a session is counting on.
+    let hold = match tag.map(|uid| handle.tags.hold(uid)).transpose() {
+        Ok(h) => h,
+        Err(TagClaimError::Unknown) => return json_error(StatusCode::NOT_FOUND, "tag not found"),
+        Err(TagClaimError::InUse) => {
+            return json_error(StatusCode::CONFLICT, "tag in use by a re-upload")
         }
-    }
+    };
 
     ws.max_message_size(LEGACY_MAX_MESSAGE)
         .max_frame_size(LEGACY_MAX_MESSAGE)
-        .on_upgrade(move |socket| {
-            handle_upload_stream(handle, socket, batch_id, tag, STREAM_READ_TIMEOUT)
+        .on_upgrade(move |socket| async move {
+            handle_upload_stream(handle, socket, batch_id, tag, STREAM_READ_TIMEOUT).await;
+            drop(hold);
         })
 }
 
@@ -1034,7 +1040,10 @@ fn optional_batch_header(headers: &HeaderMap) -> Result<Option<[u8; 32]>, Respon
 
 /// Resolve the requested tag uid (header, then query fallback).
 #[allow(clippy::result_large_err)]
-fn tag_from_request(headers: &HeaderMap, query_tag: Option<&str>) -> Result<Option<u32>, Response> {
+pub(crate) fn tag_from_request(
+    headers: &HeaderMap,
+    query_tag: Option<&str>,
+) -> Result<Option<u32>, Response> {
     if let Some(raw) = headers
         .get("swarm-tag")
         .and_then(|v| v.to_str().ok())
