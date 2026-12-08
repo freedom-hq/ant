@@ -193,11 +193,14 @@ pub enum TxError {
     #[error("rlp: {0}")]
     Rlp(String),
     /// Mined, and failed: its receipt's status isn't `0x1`, so nothing
-    /// the transaction would have done happened. It ran out of gas when
-    /// it used all of its gas limit (a revert hands back the gas it
-    /// didn't use; bee draws the same line), and the message then says
-    /// so instead of reading like a revert on the contract's checks
-    /// (issue #85).
+    /// the transaction would have done happened. A receipt doesn't say
+    /// why, so the message reads the cause off `gas_used`, a heuristic:
+    /// all of the gas limit used is out of gas (bee draws the same
+    /// line); within 1/64 of it most likely is too, out of gas in a
+    /// sub-call (a postage write's BZZ `transferFrom`), where EIP-150
+    /// keeps back 1/64 of the gas for the caller, which then reverts.
+    /// Anything less reads as a revert on the contract's checks, which
+    /// hands back the gas it didn't use (issue #85).
     #[error("{}", reverted_message(receipt_status, *gas_used, *gas_limit))]
     Reverted {
         /// The receipt's `status` (`0x0`, or empty when it had none).
@@ -244,11 +247,17 @@ pub enum TxError {
 }
 
 /// [`TxError::Reverted`]'s message: out of gas when the receipt shows
-/// the whole gas limit used, a plain revert otherwise.
+/// the whole gas limit used, most likely out of gas in a sub-call when
+/// it shows all but the 1/64 EIP-150 keeps back for the caller, a plain
+/// revert otherwise. A heuristic: see [`TxError::Reverted`].
 fn reverted_message(status: &str, gas_used: Option<u64>, gas_limit: Option<u64>) -> String {
     match (gas_used, gas_limit) {
         (Some(used), Some(limit)) if used >= limit => format!(
             "transaction ran out of gas: used all of its {limit} gas limit (receipt status {status})"
+        ),
+        (Some(used), Some(limit)) if used >= limit - limit / 64 => format!(
+            "transaction reverted after using {used} of its {limit} gas limit, most likely out \
+             of gas in a contract call it made (receipt status {status})"
         ),
         _ => format!("transaction reverted: {status}"),
     }
@@ -2681,6 +2690,53 @@ mod gas_limit_tests {
             )
         );
         assert!(matches!(err, TxError::Reverted { .. }), "{err:?}");
+    }
+
+    /// Out of gas inside a sub-call (the postage contract's BZZ
+    /// `transferFrom`): EIP-150 keeps 1/64 of the gas back for the
+    /// caller, which then reverts, so the receipt shows a little under
+    /// the limit used. It still reads as out of gas, not a bare revert.
+    #[tokio::test]
+    async fn an_out_of_gas_sub_call_says_out_of_gas() {
+        let chain = GasChain::new(|_, limit| (false, limit - limit / 64 + 1_000));
+        let wallet = Wallet::new([0x89; 32], GNOSIS_CHAIN_ID).unwrap();
+        let err = wallet
+            .top_up(&chain.client(), &POSTAGE, &BATCH, U256::one())
+            .await
+            .unwrap_err();
+        let used = POSTAGE_TOP_UP_GAS - POSTAGE_TOP_UP_GAS / 64 + 1_000;
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "transaction reverted after using {used} of its {POSTAGE_TOP_UP_GAS} gas limit, \
+                 most likely out of gas in a contract call it made (receipt status 0x0)"
+            )
+        );
+        assert!(matches!(err, TxError::Reverted { .. }), "{err:?}");
+    }
+
+    /// Where the lines fall: all of the limit, within 1/64 of it, and
+    /// below that or with no limit/receipt figure to compare.
+    #[test]
+    fn reverted_message_draws_its_lines_at_the_limit_and_one_64th() {
+        let limit = 1_000_000;
+        assert!(reverted_message("0x0", Some(limit), Some(limit)).contains("ran out of gas"));
+        assert!(
+            reverted_message("0x0", Some(limit - limit / 64), Some(limit))
+                .contains("most likely out of gas")
+        );
+        assert_eq!(
+            reverted_message("0x0", Some(limit - limit / 64 - 1), Some(limit)),
+            "transaction reverted: 0x0"
+        );
+        assert_eq!(
+            reverted_message("0x0", Some(limit), None),
+            "transaction reverted: 0x0"
+        );
+        assert_eq!(
+            reverted_message("0x0", None, Some(limit)),
+            "transaction reverted: 0x0"
+        );
     }
 
     /// A transaction the contract's checks revert hands back the gas it
