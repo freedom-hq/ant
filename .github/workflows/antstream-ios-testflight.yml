@@ -64,7 +64,7 @@ env:
 jobs:
   testflight:
     name: archive AntStream + upload to TestFlight
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     outputs:
       uploaded: ${{ steps.upload.outputs.uploaded }}
@@ -98,11 +98,27 @@ jobs:
         with:
           shared-key: antstream-testflight
 
-      - name: Select newest Xcode
+      - name: Select newest release Xcode
         if: steps.creds.outputs.ok == 'true'
         run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
+          # Not `ls | sort -V | tail -1`: that picks a beta/RC Xcode over
+          # the newest release, and App Store Connect refuses uploads
+          # built with one. The script skips them (and fails if no
+          # release Xcode is installed).
+          xcode="$(python3 .github/scripts/select-xcode.py)"
+          sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
+          xcodebuild -showsdks
+          # App Store Connect refuses builds made with an iOS SDK older
+          # than 27 from April 2027 (ITMS-90725, issue #363). Fail here
+          # rather than ship one if the image ever falls back to an older
+          # Xcode.
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iphoneos SDK: $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::iphoneos SDK $sdk is older than 27 (ITMS-90725)."
+            exit 1
+          fi
 
       - name: Write the API key
         if: steps.creds.outputs.ok == 'true'

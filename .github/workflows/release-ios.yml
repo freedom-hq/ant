@@ -44,7 +44,7 @@ env:
 jobs:
   build:
     name: build AntFFI.xcframework
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -58,6 +58,27 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-ios
+
+      - name: Select newest release Xcode
+        run: |
+          # Not `ls | sort -V | tail -1`: that picks a beta/RC Xcode over
+          # the newest release, and App Store Connect refuses uploads
+          # built with one. The script skips them (and fails if no
+          # release Xcode is installed).
+          xcode="$(python3 .github/scripts/select-xcode.py)"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks
+          # App Store Connect refuses builds made with an iOS SDK older
+          # than 27 from April 2027 (ITMS-90725, issue #363). Fail here
+          # rather than ship one if the image ever falls back to an older
+          # Xcode.
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iphoneos SDK: $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::iphoneos SDK $sdk is older than 27 (ITMS-90725)."
+            exit 1
+          fi
 
       - name: Build xcframework
         run: cargo xtask build-ios-xcframework
