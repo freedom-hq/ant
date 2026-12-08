@@ -340,6 +340,16 @@ pub struct RelayPolicy {
     state: Mutex<RelayState>,
     refused_unlisted: AtomicU64,
     reload_error: Mutex<Option<String>>,
+    /// Held across a whole [`RelayPolicy::reload_if_changed`] (stat,
+    /// read, install), so the watch and a chunk's re-read can't run one
+    /// concurrently: each read lands after the previous install, so an
+    /// older read never replaces a newer list and a batch is only once
+    /// "added".
+    reload: Mutex<()>,
+    /// Run once between a reload's read and its install, by a test that
+    /// parks a reload there.
+    #[cfg(test)]
+    after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Verify-and-heal of the relay's pushes (#347), when on.
     heal: OnceLock<Arc<RelayHeal>>,
     /// When the counters started (Unix seconds).
@@ -380,6 +390,9 @@ impl RelayPolicy {
             state: Mutex::new(RelayState::default()),
             refused_unlisted: AtomicU64::new(0),
             reload_error: Mutex::new(None),
+            reload: Mutex::new(()),
+            #[cfg(test)]
+            after_read: Mutex::new(None),
             heal: OnceLock::new(),
             started_at: unix_now(),
             announce: OnceLock::new(),
@@ -402,13 +415,25 @@ impl RelayPolicy {
     /// otherwise the batches the new list has and the previous one
     /// didn't. On an error the previous list stays in force and the error
     /// is reported in [`RelayPolicy::status`].
+    ///
+    /// Calls are serialized (the watch's poll and a chunk's re-read on a
+    /// miss can otherwise overlap): the file is read and installed under
+    /// one lock, so the list in force is always from the latest read.
     pub fn reload_if_changed(&self) -> Result<Option<Vec<[u8; 32]>>, RelayError> {
+        let _reload = self.reload.lock().expect("relay reload lock");
         let current = self.allow.read().expect("relay allowlist lock").stamp;
         if file_stamp(&self.path).ok() == current && current.is_some() {
             return Ok(None);
         }
         match read_allowlist(&self.path) {
             Ok(list) => {
+                #[cfg(test)]
+                {
+                    let hook = self.after_read.lock().expect("relay lock").take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 let n = list.entries.len();
                 let mut allow = self.allow.write().expect("relay allowlist lock");
                 let mut added: Vec<[u8; 32]> = list
@@ -1371,6 +1396,62 @@ mod tests {
             .admit(&address(3), &b.stamp(&address(3)), &[])
             .is_ok());
         assert!(policy.status().allowlist.reload_error.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The watch's poll and a chunk's re-read on a miss can call
+    /// `reload_if_changed` at once (R2-M1 of #371). Serialized, a reload
+    /// that read an older file can't install it over a newer one read
+    /// by a later reload, and the batch the newer one adds is reported
+    /// (so announced to the node) once.
+    #[test]
+    fn a_slow_reload_never_installs_an_older_list_over_a_newer_one() {
+        let dir = tmpdir("reload-race");
+        let (a, b, c) = (Batch::new(1), Batch::new(2), Batch::new(3));
+        let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+
+        // v1 adds b; the first reload (the watch) reads it, then stalls.
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *policy.after_read.lock().unwrap() = Some(Box::new(move || {
+            parked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        }));
+        let watch = {
+            let policy = policy.clone();
+            std::thread::spawn(move || policy.reload_if_changed().unwrap())
+        };
+        parked_rx.recv().unwrap();
+
+        // v2 adds c; a chunk's re-read runs while the watch is stalled.
+        write(
+            &dir,
+            &format!(
+                r#"{{ "batches": [ {}, {}, {} ] }}"#,
+                a.entry(),
+                b.entry(),
+                c.entry()
+            ),
+        );
+        let miss = {
+            let policy = policy.clone();
+            std::thread::spawn(move || policy.reload_if_changed().unwrap())
+        };
+        // Long enough for an unserialized re-read to finish first.
+        std::thread::sleep(Duration::from_millis(100));
+        go_tx.send(()).unwrap();
+        let (watch, miss) = (watch.join().unwrap(), miss.join().unwrap());
+
+        assert!(policy.is_listed(&b.id));
+        assert!(policy.is_listed(&c.id), "the newer list stays in force");
+        let mut added: Vec<[u8; 32]> = watch.into_iter().chain(miss).flatten().collect();
+        added.sort_unstable();
+        assert_eq!(added, vec![b.id, c.id], "each batch added once");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

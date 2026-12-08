@@ -5455,11 +5455,13 @@ fn read_retry_wait() -> Duration {
 ///
 /// A strict (`strict_first`, SOC) push hunts a deep storer only for one
 /// budget from its start or from its last wait on a *rejection*, not
-/// from every held failure: a shallow receipt or exhausted peers say the
-/// storers already know the batch, so holding the deep hunt open for the
-/// rest of the window would only delay the shallow-accepting walk past a
-/// caller's own timeout (the live publisher's feed update has 60 s, the
-/// window up to 112 s). Past that budget the held re-walks accept a
+/// from every held failure. Only a rejection says anything about the
+/// batch (the storers asked didn't know it yet, so no walk could have
+/// found a deep one); a shallow receipt or exhausted peers don't show
+/// the storers lack it, so holding the deep hunt open for the rest of
+/// the window on them would only delay the shallow-accepting walk past
+/// a caller's own timeout (the live publisher's feed update has 60 s,
+/// the window up to 112 s). Past that budget the held re-walks accept a
 /// shallow receipt, as the ceiling walk does.
 async fn push_with_patience<W: PushWalker>(
     fetcher: &W,
@@ -5692,15 +5694,15 @@ const BATCH_PROPAGATION: Duration = Duration::from_secs((10 + 4) * 5);
 /// still failing (exhausted peers, credit) when the window has more
 /// than that left, and records the update as failed; a shallow-only
 /// neighbourhood isn't one of those, as a strict push accepts shallow
-/// after one budget of deep hunting ([`push_with_patience`]). The walks themselves come on top: deadlines
-/// are only checked between walks, and one walk can spend up to one
-/// `PUSHSYNC_TIMEOUT` (45 s, `ant-retrieval`) per candidate peer. So a
-/// push whose last walk starts near the end of the wait and runs slow
-/// can still ack past 2 minutes: the caller then sees a timeout (504
-/// on the gateway routes, a re-dispatch in the upload manager) while
-/// the push finishes in the background. Nothing is lost; the same
-/// overshoot existed before the propagation wait (budget + walk time
-/// against the old 60 s cap).
+/// after one budget of deep hunting ([`push_with_patience`]). The
+/// walks themselves come on top: deadlines are only checked between
+/// walks, and one walk can spend up to one `PUSHSYNC_TIMEOUT` (45 s,
+/// `ant-retrieval`) per candidate peer. So a push whose last walk
+/// starts near the end of the wait and runs slow can still ack past 2
+/// minutes: the caller then sees a timeout (504 on the gateway routes,
+/// a re-dispatch in the upload manager) while the push finishes in the
+/// background. Nothing is lost; the same overshoot existed before the
+/// propagation wait (budget + walk time against the old 60 s cap).
 const PROPAGATION_REJECTION_GRACE: Duration = Duration::from_secs(30);
 
 /// Pause between re-walks while a push waits for its batch to reach
