@@ -822,11 +822,14 @@ char *ant_wallet_balance(const AntHandle *handle, const char *gnosis_rpc, char *
  *   {"reference","retrievable":bool,"total_chunks":int,"leaf_chunks":int,
  *    "intermediate_chunks":int,"checked_chunks":int,
  *    "retrievable_chunks":int,"sampled_leaves":int,"shallow_leaves":int,
- *    "unconfirmed_leaves":int,"sources":int,"error"?:string}
+ *    "unconfirmed_leaves":int,"unchecked_leaves":int,"sources":int,
+ *    "error"?:string}
  * `retrievable` is true iff the root and every interior node were
  * fetched and every checked leaf came back; a leaf whose read-back was
  * starved by our own peer accounting (`unconfirmed_leaves`) didn't come
- * back, so it withholds `retrievable`; `sources` is the minimum
+ * back, and one whose closest peers were all skipped by that accounting
+ * (`unchecked_leaves`) was never asked about, so either withholds
+ * `retrievable`; `sources` is the minimum
  * distinct-route count across the probed subset (a replication floor).
  * `reference` accepts a bare/0x 64-hex address, a `bytes://` ref, or a
  * `bzz://<ref>/<path>` URL (path ignored). `samples == 0` checks *every*
