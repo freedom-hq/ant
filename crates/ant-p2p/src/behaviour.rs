@@ -5452,8 +5452,17 @@ fn read_retry_wait() -> Duration {
 /// from the last propagation wait (so a transient exhaustion right after
 /// the storers accept the batch gets its re-walks too) — see
 /// [`Patience`].
-async fn push_with_patience(
-    fetcher: &ant_retrieval::RoutingFetcher,
+///
+/// A strict (`strict_first`, SOC) push hunts a deep storer only for one
+/// budget from its start or from its last wait on a *rejection*, not
+/// from every held failure: a shallow receipt or exhausted peers say the
+/// storers already know the batch, so holding the deep hunt open for the
+/// rest of the window would only delay the shallow-accepting walk past a
+/// caller's own timeout (the live publisher's feed update has 60 s, the
+/// window up to 112 s). Past that budget the held re-walks accept a
+/// shallow receipt, as the ceiling walk does.
+async fn push_with_patience<W: PushWalker>(
+    fetcher: &W,
     mut peers_rx: watch::Receiver<Vec<(PeerId, [u8; 32])>>,
     addr: [u8; 32],
     wire: Vec<u8>,
@@ -5467,6 +5476,10 @@ async fn push_with_patience(
     // clock its registration stamp was taken on.
     let started = tokio::time::Instant::now();
     let mut patience = Patience::new(gateway_push_patience(), started);
+    // The deep hunt's own budget: restarted only by a wait on a stamp
+    // rejection (the storers didn't know the batch yet, so no walk could
+    // have found a deep one), not by the other failures the window holds.
+    let mut hunt = patience;
     let mut last_err = None;
     let mut walk = 0u32;
     loop {
@@ -5475,11 +5488,9 @@ async fn push_with_patience(
         // deep storer: hunting the whole patience again (~30 s) ends
         // shallow anyway, so go straight to the shallow-accepting walk.
         let strict = strict_first
-            && !patience.exhausted(tokio::time::Instant::now())
+            && !hunt.exhausted(tokio::time::Instant::now())
             && !fetcher.in_shallow_neighbourhood(&addr);
-        let res = fetcher
-            .push_stamped_chunk_with_policy(addr, wire.clone(), stamp, strict)
-            .await;
+        let res = fetcher.walk(addr, wire.clone(), stamp, strict).await;
         match res {
             Ok(()) => {
                 if walk > 1 {
@@ -5507,10 +5518,11 @@ async fn push_with_patience(
                     // the batch; any other failure held here (exhausted
                     // peers, shallow receipts, credit) is only held
                     // because the batch is still in its window.
-                    if matches!(
+                    let rejected = matches!(
                         e,
                         ant_retrieval::pushsync::PushSyncError::StampRejected { .. }
-                    ) {
+                    );
+                    if rejected {
                         debug!(
                             target: "ant_p2p",
                             addr = %hex::encode(addr),
@@ -5530,6 +5542,9 @@ async fn push_with_patience(
                     last_err = Some(e);
                     tokio::time::sleep(wait).await;
                     patience.restart(tokio::time::Instant::now());
+                    if rejected {
+                        hunt.restart(tokio::time::Instant::now());
+                    }
                     continue;
                 }
                 if matches!(
@@ -5543,10 +5558,7 @@ async fn push_with_patience(
                     // shallow-accepting walk before we give up: stored
                     // shallow beats a 502 with nothing stored.
                     if strict {
-                        if let Ok(()) = fetcher
-                            .push_stamped_chunk_with_policy(addr, wire.clone(), stamp, false)
-                            .await
-                        {
+                        if let Ok(()) = fetcher.walk(addr, wire.clone(), stamp, false).await {
                             if let Some(ant_retrieval::pushsync::PushSyncError::ShallowReceipt {
                                 storage_radius,
                                 ..
@@ -5579,6 +5591,41 @@ async fn push_with_patience(
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
+    }
+}
+
+/// One pushsync walk, as [`push_with_patience`] re-runs it: the
+/// [`ant_retrieval::RoutingFetcher`] in production, a scripted walker in
+/// tests.
+trait PushWalker: Sync {
+    /// One walk; `require_deep` rejects a shallow receipt.
+    fn walk(
+        &self,
+        addr: [u8; 32],
+        wire: Vec<u8>,
+        stamp: [u8; ant_postage::STAMP_SIZE],
+        require_deep: bool,
+    ) -> impl std::future::Future<Output = Result<(), ant_retrieval::pushsync::PushSyncError>> + Send;
+    fn in_shallow_neighbourhood(&self, addr: &[u8; 32]) -> bool;
+    fn mark_shallow_neighbourhood(&self, addr: &[u8; 32], radius: u32);
+}
+
+impl PushWalker for ant_retrieval::RoutingFetcher {
+    fn walk(
+        &self,
+        addr: [u8; 32],
+        wire: Vec<u8>,
+        stamp: [u8; ant_postage::STAMP_SIZE],
+        require_deep: bool,
+    ) -> impl std::future::Future<Output = Result<(), ant_retrieval::pushsync::PushSyncError>> + Send
+    {
+        self.push_stamped_chunk_with_policy(addr, wire, stamp, require_deep)
+    }
+    fn in_shallow_neighbourhood(&self, addr: &[u8; 32]) -> bool {
+        ant_retrieval::RoutingFetcher::in_shallow_neighbourhood(self, addr)
+    }
+    fn mark_shallow_neighbourhood(&self, addr: &[u8; 32], radius: u32) {
+        ant_retrieval::RoutingFetcher::mark_shallow_neighbourhood(self, addr, radius);
     }
 }
 
@@ -5636,10 +5683,16 @@ const BATCH_PROPAGATION: Duration = Duration::from_secs((10 + 4) * 5);
 
 /// How long past [`BATCH_PROPAGATION`] a push still reads a failure (a
 /// "not found on-chain" rejection, exhausted peers, a shallow receipt)
-/// as propagation lag, for storers whose listener polls late. Short enough that the *waiting* — the whole window, then
-/// one default patience budget, 112 s — stays inside the upload
-/// manager's 2-minute push timeout (and the gateway's
-/// `CHUNK_PUSH_TIMEOUT`). The walks themselves come on top: deadlines
+/// as propagation lag, for storers whose listener polls late. Short
+/// enough that the *waiting* — the whole window, then one default
+/// patience budget, 112 s — stays inside the upload manager's 2-minute
+/// push timeout (and the gateway's `CHUNK_PUSH_TIMEOUT`). Not inside
+/// every caller's: the live publisher's feed update (`POST /soc`,
+/// `PUBLISH_TIMEOUT` in `ant-ffi`, 60 s) times out on a push that is
+/// still failing (exhausted peers, credit) when the window has more
+/// than that left, and records the update as failed; a shallow-only
+/// neighbourhood isn't one of those, as a strict push accepts shallow
+/// after one budget of deep hunting ([`push_with_patience`]). The walks themselves come on top: deadlines
 /// are only checked between walks, and one walk can spend up to one
 /// `PUSHSYNC_TIMEOUT` (45 s, `ant-retrieval`) per candidate peer. So a
 /// push whose last walk starts near the end of the wait and runs slow
@@ -16043,7 +16096,7 @@ mod tests {
         assert_eq!(
             propagation_wait(lag_until, now),
             Some(PROPAGATION_RETRY),
-            "a relayed push of the new batch waits out any failure"
+            "a push on the new batch waits out any failure"
         );
         let window = BATCH_PROPAGATION + PROPAGATION_REJECTION_GRACE;
         assert!(
@@ -16114,6 +16167,103 @@ mod tests {
         assert!(!waited.exhausted(at(61)));
         assert!(!waited.exhausted(at(71)));
         assert!(waited.exhausted(at(72)));
+    }
+
+    /// A scripted [`PushWalker`]: a strict walk fails with a stamp
+    /// rejection until `rejecting_until` (tokio clock), then with a
+    /// shallow receipt; a shallow-accepting walk is stored. Records each
+    /// walk's policy and time.
+    struct ShallowOnlyWalker {
+        t0: tokio::time::Instant,
+        rejecting_until: Duration,
+        walks: std::sync::Mutex<Vec<(bool, Duration)>>,
+    }
+
+    impl PushWalker for ShallowOnlyWalker {
+        fn walk(
+            &self,
+            _addr: [u8; 32],
+            _wire: Vec<u8>,
+            _stamp: [u8; ant_postage::STAMP_SIZE],
+            require_deep: bool,
+        ) -> impl std::future::Future<Output = Result<(), ant_retrieval::pushsync::PushSyncError>> + Send
+        {
+            use ant_retrieval::pushsync::PushSyncError;
+            let at = self.t0.elapsed();
+            self.walks.lock().unwrap().push((require_deep, at));
+            let res = if at < self.rejecting_until {
+                Err(PushSyncError::StampRejected {
+                    batch_id: [0; 32],
+                    rejections: 3,
+                    sample: "invalid stamp: batchstore get: storage: not found".into(),
+                })
+            } else if require_deep {
+                Err(PushSyncError::ShallowReceipt {
+                    po: 3,
+                    storage_radius: 8,
+                })
+            } else {
+                Ok(())
+            };
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                res
+            }
+        }
+        fn in_shallow_neighbourhood(&self, _addr: &[u8; 32]) -> bool {
+            false
+        }
+        fn mark_shallow_neighbourhood(&self, _addr: &[u8; 32], _radius: u32) {}
+    }
+
+    /// PR #371 R1-F1: a node's own strict (SOC, feed-update) push on a
+    /// batch inside its propagation window whose neighbourhood only gives
+    /// shallow receipts still gets its shallow-accepting walk after one
+    /// patience budget (~12 s), as before #366, instead of hunting deep
+    /// until the window ends (≤ 112 s, past the live publisher's 60 s
+    /// feed-update timeout). Only a wait on a stamp rejection restarts
+    /// the deep hunt: storers that don't know the batch yet can't have
+    /// given a deep receipt.
+    #[tokio::test(start_paused = true)]
+    async fn a_strict_push_in_the_window_falls_back_to_shallow_after_its_hunt() {
+        for rejecting_until in [Duration::ZERO, Duration::from_secs(30)] {
+            let walker = ShallowOnlyWalker {
+                t0: tokio::time::Instant::now(),
+                rejecting_until,
+                walks: std::sync::Mutex::default(),
+            };
+            let (_tx, peers_rx) = watch::channel(Vec::new());
+            // The window is on the real clock, which a paused tokio clock
+            // doesn't move: it stays open for the whole test.
+            let lag_until = Some(Instant::now() + Duration::from_secs(300));
+            let res = tokio::time::timeout(
+                Duration::from_secs(90),
+                push_with_patience(
+                    &walker,
+                    peers_rx,
+                    [7; 32],
+                    vec![0; 16],
+                    [0; ant_postage::STAMP_SIZE],
+                    true,
+                    lag_until,
+                ),
+            )
+            .await
+            .expect("still hunting deep after 90 s: the window held the hunt open");
+            assert!(res.is_ok(), "{res:?}");
+            let walks = walker.walks.lock().unwrap().clone();
+            let (deep, at) = *walks.last().unwrap();
+            assert!(!deep, "stored by a shallow-accepting walk: {walks:?}");
+            let hunt = rejecting_until + gateway_push_patience();
+            assert!(
+                at >= hunt && at < hunt + PROPAGATION_RETRY + Duration::from_secs(1),
+                "shallow walk at {at:?}, the hunt ran to {hunt:?}: {walks:?}"
+            );
+            assert!(
+                walks.iter().all(|&(d, t)| d == (t < hunt)),
+                "deep until the hunt ends, shallow after: {walks:?}"
+            );
+        }
     }
 
     /// A failure is waited out, a block at a time, only while the batch
