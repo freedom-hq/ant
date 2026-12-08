@@ -859,12 +859,15 @@ struct FileDetailView: View {
             // broken — that's the number "Push again" acts on. Shallow-but-
             // reachable parts aren't shown: they don't affect whether the
             // file loads, and listing them under "Stored safely" reads as a
-            // problem when there isn't one.
+            // problem when there isn't one. Parts nobody could be asked
+            // about get their own row: they aren't known to be missing,
+            // and a re-push doesn't touch them.
             if !p.retrievable {
-                let unreachable = p.checkedChunks >= p.retrievableChunks
-                    ? p.checkedChunks - p.retrievableChunks : 0
-                if unreachable > 0 {
-                    detailRow("Unreachable parts", "\(unreachable)")
+                if p.unreachableCount > 0 {
+                    detailRow("Unreachable parts", "\(p.unreachableCount)")
+                }
+                if p.uncheckedCount > 0 {
+                    detailRow("Parts not checked yet", "\(p.uncheckedCount)")
                 }
             }
         }
@@ -1067,7 +1070,10 @@ struct FileDetailView: View {
         // the daemon's automatic heal result — a degraded heal (ran to the end
         // but couldn't confirm deep reachability) is exactly what Push again
         // repairs, so offer it without requiring a manual verify first.
-        if let p = node.propagation[job.id] { return !p.isStoredSafely }
+        // A verdict short only on parts nobody could be asked about has
+        // nothing to re-push (the heal re-pushes confirmed misses); the
+        // card tells the user to check again instead.
+        if let p = node.propagation[job.id] { return !p.isStoredSafely && !p.isOnlyUnchecked }
         return job.isDegraded
     }
 
@@ -1097,12 +1103,16 @@ struct FileDetailView: View {
         return (job.status.capitalized, .gray, "minus.circle")
     }
 
-    /// Only shown for the genuinely-broken state (`!isStoredSafely`): some
-    /// parts aren't retrievable from the network at all, so Push again has
-    /// real work to do.
+    /// Only shown for the not-stored-safely state (`!isStoredSafely`).
+    /// Usually some parts aren't retrievable from the network at all, so
+    /// Push again has real work to do; when the only gap is parts this
+    /// device couldn't ask about, the remedy is to check again later.
     private func verificationExplanation(_ p: PropagationInfo) -> String {
         if p.totalChunks == 0 {
             return "We couldn't find this file on the network. Push it again to store it."
+        }
+        if p.isOnlyUnchecked {
+            return "Some parts couldn't be checked right now: the peers that hold them aren't taking requests from this device for the moment. Nothing was found missing. Check again in a little while."
         }
         return "Some parts of this file aren't on the network yet, so others may not be able to open it. Push it again to store the missing parts."
     }
