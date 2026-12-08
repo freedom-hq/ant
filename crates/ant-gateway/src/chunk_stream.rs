@@ -71,7 +71,8 @@
 //! full API stays private. It speaks `bee-chunk-stream-v1` only, takes no
 //! connection batch, and refuses Gets. Every Put must carry a pre-signed
 //! stamp that [`crate::relay::RelayPolicy`] admits: a batch on the
-//! operator's allowlist, a stamp timestamp within the relay's window,
+//! operator's allowlist (re-read once before a batch is refused as
+//! unlisted, #366), a stamp timestamp within the relay's window,
 //! bee's full `Stamp.Valid` check against the listed owner, depth and
 //! bucket depth, then the batch's rate (`BUSY`) and daily quota
 //! (`UNAVAILABLE`). A repeat of a chunk and stamp the relay already
@@ -804,7 +805,7 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
     // push's outcome (below).
     let mut ticket: Option<RelayTicket> = None;
     let admitted = match &conn.relay {
-        Some(policy) => match relay_stamp(policy, &req, &address, &req.data) {
+        Some(policy) => match relay_stamp(policy, &req, &address, &req.data).await {
             Ok(Admission::Push(t)) => {
                 let pair = (t.batch(), Some(req.stamp.clone()));
                 ticket = Some(t);
@@ -920,8 +921,10 @@ async fn handle_put(conn: &V1Conn, req: pb::PutRequest) -> pb::Response {
 /// [`crate::relay::FAILED_HOLD`] or with the replay memory full is `BUSY`
 /// (retry shortly), over the daily quota `UNAVAILABLE`; a stamp already
 /// used for other data at the address (another SOC body) is
-/// `BAD_REQUEST` (re-sign the chunk and send it again).
-fn relay_stamp(
+/// `BAD_REQUEST` (re-sign the chunk and send it again). A batch that
+/// isn't listed re-reads the allowlist before it is refused
+/// ([`RelayPolicy::admit_reloading`]).
+async fn relay_stamp(
     policy: &Arc<RelayPolicy>,
     req: &pb::PutRequest,
     address: &[u8; 32],
@@ -935,7 +938,7 @@ fn relay_stamp(
         };
         return Err((pb::Status::BadRequest, why));
     };
-    match policy.admit(address, &stamp, data) {
+    match policy.admit_reloading(address, &stamp, data).await {
         Ok(admission) => Ok(admission),
         Err(
             r @ (RelayReject::RateLimited

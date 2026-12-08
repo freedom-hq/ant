@@ -5438,25 +5438,20 @@ fn read_retry_wait() -> Duration {
 ///
 /// `rejections_are_lag_until` is set for a batch this node just bought,
 /// or that its relay allowlist just gained ([`rejection_lag_deadline`]).
-/// Until then a "not found on-chain"
-/// rejection means the storers haven't synced the batch's creation
-/// block yet, so the push waits a block and re-walks instead of
-/// failing, however long the patience budget is. Only those waits run
-/// past the budget: every other failure still gets the ordinary
-/// patience budget, counted from the last propagation wait (so a
-/// transient exhaustion right after the storers accept the batch gets
-/// its re-walks too) — see [`Patience`].
-///
-/// With `hold_any_failure` (a relay pushing a chunk it took in,
-/// `PushChunk::direct`), every failure inside that window is waited out
-/// the same way (issue #359). The storers learn a new batch over a minute
-/// or so, not all at once, so a walk then often ends with forwarders that
-/// know the batch failing to reach storers that don't ("exhausted
-/// pushsync peers … could not push chunk"), or with only shallow
-/// receipts, rather than with a stamp rejection. A node's own upload jobs
-/// re-dispatch such a push; nothing on a relay does, and its client's
-/// retries of the same chunk and stamp are answered `BUSY` for the
-/// relay's `FAILED_HOLD` (10 s) after a failure.
+/// Until then any failure is waited out: the push waits a block and
+/// re-walks instead of failing, however long the patience budget is. A
+/// "not found on-chain" rejection means the storers haven't synced the
+/// batch's creation block yet; and since they learn a new batch over a
+/// minute or so, not all at once, a walk then also often ends with
+/// forwarders that know the batch failing to reach storers that don't
+/// ("exhausted pushsync peers … could not push chunk"), or with only
+/// shallow receipts (issue #359 for a relay's pushes, #366 for a node's
+/// own, which would otherwise fail and be re-dispatched by its upload
+/// job, again and again). Only those waits run past the budget: after
+/// the window every failure gets the ordinary patience budget, counted
+/// from the last propagation wait (so a transient exhaustion right after
+/// the storers accept the batch gets its re-walks too) — see
+/// [`Patience`].
 #[allow(clippy::too_many_arguments)]
 async fn push_with_patience(
     fetcher: &ant_retrieval::RoutingFetcher,
@@ -5466,7 +5461,6 @@ async fn push_with_patience(
     stamp: [u8; ant_postage::STAMP_SIZE],
     strict_first: bool,
     rejections_are_lag_until: Option<Instant>,
-    hold_any_failure: bool,
 ) -> Result<(), ant_retrieval::pushsync::PushSyncError> {
     // The patience budget runs on tokio's clock (as the fetcher's credit
     // deadline does), so tests can drive it with a paused clock; the
@@ -5507,18 +5501,13 @@ async fn push_with_patience(
                 // instant clear failure into a slow opaque one
                 // (phantom-batch report). Except for a just-bought
                 // batch: storers learn of it only once their postage
-                // listeners sync its creation block. A relayed push of
-                // one waits out any failure in that window.
-                if let Some(wait) = propagation_wait(
-                    &e,
-                    rejections_are_lag_until,
-                    Instant::now(),
-                    hold_any_failure,
-                ) {
+                // listeners sync its creation block. A push of one
+                // waits out any failure in that window.
+                if let Some(wait) = propagation_wait(rejections_are_lag_until, Instant::now()) {
                     // Only a stamp rejection says the storers don't know
-                    // the batch; any other failure held here (a relayed
-                    // push's exhausted peers, shallow receipts, credit) is
-                    // only held because the batch is still in its window.
+                    // the batch; any other failure held here (exhausted
+                    // peers, shallow receipts, credit) is only held
+                    // because the batch is still in its window.
                     if matches!(
                         e,
                         ant_retrieval::pushsync::PushSyncError::StampRejected { .. }
@@ -5536,7 +5525,7 @@ async fn push_with_patience(
                             addr = %hex::encode(addr),
                             walk,
                             err = %e,
-                            "relayed push failed inside the batch's propagation window; holding it and waiting a block to re-walk",
+                            "push failed inside the batch's propagation window; holding it and waiting a block to re-walk",
                         );
                     }
                     last_err = Some(e);
@@ -5645,9 +5634,9 @@ fn gateway_push_patience() -> Duration {
 /// follows the buy receipt, so it never starts early.
 const BATCH_PROPAGATION: Duration = Duration::from_secs((10 + 4) * 5);
 
-/// How long past [`BATCH_PROPAGATION`] a push still reads a "not found
-/// on-chain" rejection as propagation lag, for storers whose listener
-/// polls late. Short enough that the *waiting* — the whole window, then
+/// How long past [`BATCH_PROPAGATION`] a push still reads a failure (a
+/// "not found on-chain" rejection, exhausted peers, a shallow receipt)
+/// as propagation lag, for storers whose listener polls late. Short enough that the *waiting* — the whole window, then
 /// one default patience budget, 112 s — stays inside the upload
 /// manager's 2-minute push timeout (and the gateway's
 /// `CHUNK_PUSH_TIMEOUT`). The walks themselves come on top: deadlines
@@ -5684,7 +5673,8 @@ impl BoughtBatch {
         now < self.registered + BATCH_PROPAGATION
     }
 
-    /// Until when a "not found on-chain" rejection is propagation lag.
+    /// Until when a push's failures (a "not found on-chain" rejection
+    /// above all) are propagation lag.
     fn rejections_are_lag_until(&self) -> Instant {
         self.registered + BATCH_PROPAGATION + PROPAGATION_REJECTION_GRACE
     }
@@ -5703,32 +5693,18 @@ fn note_bought_batch(state: &mut SwarmState, batch_id: [u8; 32], block: Option<u
         });
 }
 
-/// How long a push waits before re-walking after `err`: `Some` only
-/// while the batch is still propagating (`lag_until` in the future), for
-/// a "not found on-chain" rejection, or for any failure with
-/// `any_failure` (a relayed push, see [`push_with_patience`]); at most
-/// one block.
-fn propagation_wait(
-    err: &ant_retrieval::pushsync::PushSyncError,
-    lag_until: Option<Instant>,
-    now: Instant,
-    any_failure: bool,
-) -> Option<Duration> {
-    if !any_failure
-        && !matches!(
-            err,
-            ant_retrieval::pushsync::PushSyncError::StampRejected { .. }
-        )
-    {
-        return None;
-    }
+/// How long a push waits before re-walking after a failure, whatever
+/// the failure (see [`push_with_patience`]): `Some` only while the batch
+/// is still propagating (`lag_until` in the future), at most one block.
+fn propagation_wait(lag_until: Option<Instant>, now: Instant) -> Option<Duration> {
     let left = lag_until?.saturating_duration_since(now);
     (!left.is_zero()).then(|| PROPAGATION_RETRY.min(left))
 }
 
-/// Until when a push stamped with `stamp` may treat "not found on-chain"
-/// as propagation lag: set only for a batch this node just bought, or one
-/// a relay just listed (pushed with its owner's stamps).
+/// Until when a push stamped with `stamp` waits out its failures as
+/// propagation lag ([`propagation_wait`]): set only for a batch this node
+/// just bought, or one a relay just listed (pushed with its owner's
+/// stamps).
 fn rejection_lag_deadline(
     state: &SwarmState,
     stamp: &[u8; ant_postage::STAMP_SIZE],
@@ -6459,7 +6435,6 @@ fn push_with_stamp(
             stamp,
             false,
             lag_until,
-            direct,
         );
         tokio::pin!(push);
         let step = next_push_step(push.as_mut(), stored, &mut ack, true, &background_hunts).await;
@@ -6595,7 +6570,6 @@ fn push_soc_with_stamp(
             stamp,
             true,
             lag_until,
-            direct,
         );
         tokio::pin!(push);
         let mut ack = ack;
@@ -15395,6 +15369,66 @@ mod tests {
         );
     }
 
+    /// Issue #366: a node's own push (not relayed) stamped with a batch
+    /// it just bought waits out any failure while the batch is in its
+    /// propagation window, not only a stamp rejection: here a walk that
+    /// fails for want of credit, as one that ends in exhausted peers or
+    /// a shallow receipt would. It is held until the window ends, then
+    /// gets its usual patience and fails. (Without the hold it failed
+    /// after one patience budget, at once in real time.)
+    #[tokio::test(start_paused = true)]
+    async fn a_nodes_own_push_on_a_just_bought_batch_waits_out_any_failure() {
+        use ant_retrieval::accounting::{Accounting, OVERDRAFT_LIMIT};
+        let mut state = SwarmState::new(
+            32,
+            [0u8; 32],
+            false,
+            None,
+            None,
+            None,
+            crate::PeerEthMap::new(),
+        );
+        let accounting = Arc::new(Accounting::new());
+        state.accounting = Some(accounting.clone());
+        let peer = PeerId::random();
+        state.peers_watch.send_replace(vec![(peer, [0x80u8; 32])]);
+        let _held = accounting
+            .try_reserve(peer, OVERDRAFT_LIMIT)
+            .expect("a fresh peer has its whole limit");
+        // The stamp's batch (all zeroes) was bought: its window (on the
+        // real clock, as registration is) has `LEFT` to run.
+        const LEFT: Duration = Duration::from_millis(400);
+        note_bought_batch(&mut state, [0u8; 32], Some(48_500_000));
+        let bought = state.bought_batches.get_mut(&[0u8; 32]).unwrap();
+        bought.registered = Instant::now() + LEFT;
+        bought.registered -= BATCH_PROPAGATION + PROPAGATION_REJECTION_GRACE;
+        let behaviour = libp2p_stream::Behaviour::default();
+        let (ack, rx) = oneshot::channel();
+        let started = Instant::now();
+        push_with_stamp(
+            &state,
+            &behaviour.new_control(),
+            1,
+            [0u8; 32],
+            vec![0u8; 16],
+            [0u8; ant_postage::STAMP_SIZE],
+            false,
+            false,
+            false, // the node's own push, not a relay's
+            ack,
+        );
+        let reply = rx.await.expect("acked");
+        let ControlAck::Error { message } = reply else {
+            panic!("expected an error, got {reply:?}");
+        };
+        assert!(message.contains("no pushsync peer has credit"), "{message}");
+        assert!(
+            started.elapsed() >= LEFT,
+            "failed after {:?}, inside the window",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn disable_pushsync_swap_only_stops_the_named_chequebook() {
         let dir = tempfile::tempdir().unwrap();
@@ -16005,27 +16039,11 @@ mod tests {
             stamp
         };
         let lag_until = rejection_lag_deadline(&state, &stamp_of(fresh));
-        let rejected = ant_retrieval::pushsync::PushSyncError::StampRejected {
-            batch_id: fresh,
-            rejections: 3,
-            sample: "invalid stamp: batchstore get: storage: not found".into(),
-        };
-        let exhausted = ant_retrieval::pushsync::PushSyncError::Remote(
-            "exhausted pushsync peers (last: handler: push to closest chunk …: could not push chunk)"
-                .into(),
-        );
         let now = Instant::now();
-        for e in [&rejected, &exhausted] {
-            assert_eq!(
-                propagation_wait(e, lag_until, now, true),
-                Some(PROPAGATION_RETRY),
-                "a relayed push of the new batch waits out {e}"
-            );
-        }
         assert_eq!(
-            propagation_wait(&exhausted, lag_until, now, false),
-            None,
-            "a node's own push gets its usual patience for that"
+            propagation_wait(lag_until, now),
+            Some(PROPAGATION_RETRY),
+            "a relayed push of the new batch waits out any failure"
         );
         let window = BATCH_PROPAGATION + PROPAGATION_REJECTION_GRACE;
         assert!(
@@ -16045,13 +16063,11 @@ mod tests {
         note(&mut state, &mut peerstore, fresh);
         assert_eq!(
             propagation_wait(
-                &rejected,
                 rejection_lag_deadline(&state, &stamp_of(fresh)),
                 Instant::now(),
-                true
             ),
             None,
-            "past the window, a rejection fails the push"
+            "past the window, a failure fails the push"
         );
     }
 
@@ -16084,13 +16100,12 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
 
-        // No propagation wait (e.g. only "exhausted pushsync peers"
-        // failures for a just-bought batch): the plain budget, however
-        // far off the batch's lag deadline is.
+        // No propagation wait (a batch past its window, or never in
+        // one): the plain budget.
         let plain = Patience::new(budget, t0);
         assert!(!plain.exhausted(at(11)));
         assert!(plain.exhausted(at(12)));
-        assert!(plain.exhausted(at(13)), "not held open until lag_until");
+        assert!(plain.exhausted(at(13)));
 
         // Storers rejected the batch until t=60, then a transient
         // failure: it still gets its re-walks for one budget.
@@ -16101,32 +16116,21 @@ mod tests {
         assert!(waited.exhausted(at(72)));
     }
 
-    /// A "not found on-chain" rejection is waited out, a block at a
-    /// time, only while the batch is still propagating; any other
-    /// failure, or a rejection after the window, isn't.
+    /// A failure is waited out, a block at a time, only while the batch
+    /// is still propagating; not after the window, nor for a batch that
+    /// wasn't just bought or listed.
     #[test]
-    fn only_a_propagating_batch_waits_out_a_rejection() {
-        use ant_retrieval::pushsync::PushSyncError;
-        let rejected = PushSyncError::StampRejected {
-            batch_id: [1; 32],
-            rejections: 2,
-            sample: "invalid stamp: batchstore get: storage: not found".into(),
-        };
-        let other = PushSyncError::ReceiptMismatch;
+    fn only_a_propagating_batch_waits_out_a_failure() {
         let now = Instant::now();
         let later = now + Duration::from_secs(60);
+        assert_eq!(propagation_wait(Some(later), now), Some(PROPAGATION_RETRY));
         assert_eq!(
-            propagation_wait(&rejected, Some(later), now, false),
-            Some(PROPAGATION_RETRY)
-        );
-        assert_eq!(
-            propagation_wait(&rejected, Some(now + Duration::from_secs(2)), now, false),
+            propagation_wait(Some(now + Duration::from_secs(2)), now),
             Some(Duration::from_secs(2)),
             "never waits past the window"
         );
-        assert_eq!(propagation_wait(&rejected, Some(now), now, false), None);
-        assert_eq!(propagation_wait(&rejected, None, now, false), None);
-        assert_eq!(propagation_wait(&other, Some(later), now, false), None);
+        assert_eq!(propagation_wait(Some(now), now), None);
+        assert_eq!(propagation_wait(None, now), None);
     }
 
     #[test]

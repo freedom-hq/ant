@@ -2166,10 +2166,11 @@ pub async fn storage_connect(
     // the client connects it) hasn't reached the storers yet. Register it
     // as bought at its creation block, like the node's own buy, so it
     // reads unusable (`propagating`; uploads still go ahead) through the
-    // propagation window and a push's "not found on-chain" is waited out
-    // instead of failing. The window runs from registration, so it can
-    // outlast the real one by the block's age (under 70 s), and a batch
-    // diluted within the window reads as fresh too. A batch the node
+    // propagation window and a push's failures in it ("not found
+    // on-chain", exhausted peers) are waited out instead of failing. The
+    // window runs from registration, so it can outlast the real one by
+    // the block's age (under 70 s), and a batch diluted within the window
+    // reads as fresh too. A batch the node
     // already stamps with is left alone: re-connecting it must not mark
     // a batch in use unusable. A zero creation block next to a non-zero
     // owner is a backend that hasn't caught up: fresh, as of the head. So
