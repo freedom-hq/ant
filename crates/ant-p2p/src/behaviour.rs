@@ -149,7 +149,7 @@ fn batch_view(
         !rejected && !propagating,
         !rejected && propagating,
         state.runtime_registered.get(id).copied(),
-        bought.map(|b| b.block),
+        bought.and_then(|b| b.block),
     );
     view.relay = state.relays.url_for(id);
     view
@@ -1462,10 +1462,12 @@ struct SwarmState {
     /// block yet. Batches reloaded from disk at startup have no entry.
     runtime_registered: HashMap<[u8; 32], Instant>,
     /// Batches registered right after this node bought them, or right
-    /// after they were bought for it (`RegisterBatch::bought_at_block`). Until [`BATCH_PROPAGATION`]
-    /// has passed, such a batch is reported not usable, and a peer's
-    /// "not found on-chain" is propagation lag rather than a phantom
-    /// batch.
+    /// after they were bought for it (`RegisterBatch::bought_at_block`),
+    /// and a relay's batches its allowlist gained while it runs
+    /// (`NoteFreshBatch`, issue #359). Until [`BATCH_PROPAGATION`] has
+    /// passed, such a batch is reported not usable (if the node stamps
+    /// with it), and a peer's "not found on-chain" is propagation lag
+    /// rather than a phantom batch.
     bought_batches: HashMap<[u8; 32], BoughtBatch>,
     /// Last successfully-resolved sequence-feed index per
     /// `(owner, topic)` (perf-lab Experiment 6b). Sequence feeds are
@@ -4782,6 +4784,16 @@ fn handle_control_command(
                 });
             });
         }
+        ControlCommand::NoteFreshBatch { batch_id, ack } => {
+            // A relay pushes chunks other nodes stamped with this batch,
+            // which the storers may not know yet: waited out as for a
+            // batch this node just bought (issue #359).
+            note_bought_batch(state, batch_id, None);
+            debug!(target: "ant_p2p", batch = %hex::encode(batch_id), "relay batch noted as fresh");
+            let _ = ack.send(ControlAck::Ok {
+                message: format!("batch 0x{} noted as fresh", hex::encode(batch_id)),
+            });
+        }
         ControlCommand::RegisterBatch {
             batch_id,
             depth,
@@ -4813,7 +4825,7 @@ fn handle_control_command(
                     }
                 }
                 if let Some(block) = bought_at_block {
-                    note_bought_batch(state, batch_id, block);
+                    note_bought_batch(state, batch_id, Some(block));
                 }
                 let _ = ack.send(ControlAck::Ok {
                     message: format!("batch 0x{} refreshed", hex::encode(batch_id)),
@@ -4834,7 +4846,7 @@ fn handle_control_command(
                     issuers.insert(batch_id, issuer);
                     state.runtime_registered.insert(batch_id, Instant::now());
                     if let Some(block) = bought_at_block {
-                        note_bought_batch(state, batch_id, block);
+                        note_bought_batch(state, batch_id, Some(block));
                     }
                     info!(
                         target: "ant_p2p",
@@ -5497,8 +5509,9 @@ fn read_retry_wait() -> Duration {
 /// retrievable from an independent node — a 201'd write the network
 /// cannot see.)
 ///
-/// `rejections_are_lag_until` is set for a batch this node just bought
-/// ([`rejection_lag_deadline`]). Until then a "not found on-chain"
+/// `rejections_are_lag_until` is set for a batch this node just bought,
+/// or that its relay allowlist just gained ([`rejection_lag_deadline`]).
+/// Until then a "not found on-chain"
 /// rejection means the storers haven't synced the batch's creation
 /// block yet, so the push waits a block and re-walks instead of
 /// failing, however long the patience budget is. Only those waits run
@@ -5506,6 +5519,18 @@ fn read_retry_wait() -> Duration {
 /// patience budget, counted from the last propagation wait (so a
 /// transient exhaustion right after the storers accept the batch gets
 /// its re-walks too) — see [`Patience`].
+///
+/// With `hold_any_failure` (a relay pushing a chunk it took in,
+/// `PushChunk::direct`), every failure inside that window is waited out
+/// the same way (issue #359). The storers learn a new batch over a minute
+/// or so, not all at once, so a walk then often ends with forwarders that
+/// know the batch failing to reach storers that don't ("exhausted
+/// pushsync peers … could not push chunk"), or with only shallow
+/// receipts, rather than with a stamp rejection. A node's own upload jobs
+/// re-dispatch such a push; nothing on a relay does, and its client's
+/// retries of the same chunk and stamp are answered `BUSY` for the
+/// relay's `FAILED_HOLD` (10 s) after a failure.
+#[allow(clippy::too_many_arguments)]
 async fn push_with_patience(
     fetcher: &ant_retrieval::RoutingFetcher,
     mut peers_rx: watch::Receiver<Vec<(PeerId, [u8; 32])>>,
@@ -5514,6 +5539,7 @@ async fn push_with_patience(
     stamp: [u8; ant_postage::STAMP_SIZE],
     strict_first: bool,
     rejections_are_lag_until: Option<Instant>,
+    hold_any_failure: bool,
 ) -> Result<(), ant_retrieval::pushsync::PushSyncError> {
     // The patience budget runs on tokio's clock (as the fetcher's credit
     // deadline does), so tests can drive it with a paused clock; the
@@ -5554,15 +5580,38 @@ async fn push_with_patience(
                 // instant clear failure into a slow opaque one
                 // (phantom-batch report). Except for a just-bought
                 // batch: storers learn of it only once their postage
-                // listeners sync its creation block.
-                if let Some(wait) = propagation_wait(&e, rejections_are_lag_until, Instant::now()) {
-                    debug!(
-                        target: "ant_p2p",
-                        addr = %hex::encode(addr),
-                        walk,
-                        err = %e,
-                        "batch not yet known to the storers (just bought); waiting a block to re-walk",
-                    );
+                // listeners sync its creation block. A relayed push of
+                // one waits out any failure in that window.
+                if let Some(wait) = propagation_wait(
+                    &e,
+                    rejections_are_lag_until,
+                    Instant::now(),
+                    hold_any_failure,
+                ) {
+                    // Only a stamp rejection says the storers don't know
+                    // the batch; any other failure held here (a relayed
+                    // push's exhausted peers, shallow receipts, credit) is
+                    // only held because the batch is still in its window.
+                    if matches!(
+                        e,
+                        ant_retrieval::pushsync::PushSyncError::StampRejected { .. }
+                    ) {
+                        debug!(
+                            target: "ant_p2p",
+                            addr = %hex::encode(addr),
+                            walk,
+                            err = %e,
+                            "batch not yet known to the storers (just bought or newly listed); waiting a block to re-walk",
+                        );
+                    } else {
+                        debug!(
+                            target: "ant_p2p",
+                            addr = %hex::encode(addr),
+                            walk,
+                            err = %e,
+                            "relayed push failed inside the batch's propagation window; holding it and waiting a block to re-walk",
+                        );
+                    }
                     last_err = Some(e);
                     tokio::time::sleep(wait).await;
                     patience.restart(tokio::time::Instant::now());
@@ -5690,12 +5739,14 @@ const PROPAGATION_REJECTION_GRACE: Duration = Duration::from_secs(30);
 const PROPAGATION_RETRY: Duration = Duration::from_secs(5);
 
 /// A batch this node registered right after buying it, or right after
-/// someone else bought it for the node (the gateway's connect route).
+/// someone else bought it for the node (the gateway's connect route), or
+/// one a relay's allowlist just gained (`NoteFreshBatch`).
 #[derive(Debug, Clone, Copy)]
 struct BoughtBatch {
     /// The `createBatch` receipt's block (a connected batch's creation
-    /// block), reported as `blockNumber`.
-    block: u64,
+    /// block), reported as `blockNumber`. `None` for a relay's newly
+    /// listed batch, whose block the relay doesn't read.
+    block: Option<u64>,
     registered: Instant,
 }
 
@@ -5712,9 +5763,10 @@ impl BoughtBatch {
     }
 }
 
-/// Record a batch registered right after its buy. A second
-/// registration (a retried buy flow) keeps the first record.
-fn note_bought_batch(state: &mut SwarmState, batch_id: [u8; 32], block: u64) {
+/// Record a batch registered right after its buy, or newly listed on
+/// this relay. A second registration (a retried buy flow) keeps the
+/// first record.
+fn note_bought_batch(state: &mut SwarmState, batch_id: [u8; 32], block: Option<u64>) {
     state
         .bought_batches
         .entry(batch_id)
@@ -5725,17 +5777,22 @@ fn note_bought_batch(state: &mut SwarmState, batch_id: [u8; 32], block: u64) {
 }
 
 /// How long a push waits before re-walking after `err`: `Some` only
-/// for a "not found on-chain" rejection while the batch is still
-/// propagating (`lag_until` in the future), at most one block.
+/// while the batch is still propagating (`lag_until` in the future), for
+/// a "not found on-chain" rejection, or for any failure with
+/// `any_failure` (a relayed push, see [`push_with_patience`]); at most
+/// one block.
 fn propagation_wait(
     err: &ant_retrieval::pushsync::PushSyncError,
     lag_until: Option<Instant>,
     now: Instant,
+    any_failure: bool,
 ) -> Option<Duration> {
-    if !matches!(
-        err,
-        ant_retrieval::pushsync::PushSyncError::StampRejected { .. }
-    ) {
+    if !any_failure
+        && !matches!(
+            err,
+            ant_retrieval::pushsync::PushSyncError::StampRejected { .. }
+        )
+    {
         return None;
     }
     let left = lag_until?.saturating_duration_since(now);
@@ -5743,7 +5800,8 @@ fn propagation_wait(
 }
 
 /// Until when a push stamped with `stamp` may treat "not found on-chain"
-/// as propagation lag: set only for a batch this node just bought.
+/// as propagation lag: set only for a batch this node just bought, or one
+/// a relay just listed (pushed with its owner's stamps).
 fn rejection_lag_deadline(
     state: &SwarmState,
     stamp: &[u8; ant_postage::STAMP_SIZE],
@@ -6474,6 +6532,7 @@ fn push_with_stamp(
             stamp,
             false,
             lag_until,
+            direct,
         );
         tokio::pin!(push);
         let step = next_push_step(push.as_mut(), stored, &mut ack, true, &background_hunts).await;
@@ -6609,6 +6668,7 @@ fn push_soc_with_stamp(
             stamp,
             true,
             lag_until,
+            direct,
         );
         tokio::pin!(push);
         let mut ack = ack;
@@ -16036,6 +16096,99 @@ mod tests {
         assert!(!propagating(&views, bought_id));
     }
 
+    /// A relay's newly listed batch (issue #359): its owner's stamps get
+    /// the just-bought window, so the relay's push of a chunk the storers
+    /// refuse waits a block and walks again instead of failing, whether
+    /// the walk ended in a stamp rejection or, with only some storers
+    /// knowing the batch, in exhausted peers. It isn't registered for
+    /// stamping, and a batch already noted keeps its first window.
+    #[tokio::test]
+    async fn a_relays_newly_listed_batch_gets_the_propagation_window() {
+        let fresh = [0x0du8; 32];
+        let listed_at_start = [0x0eu8; 32];
+        let mut state = SwarmState::new(
+            32,
+            [0u8; 32],
+            false,
+            None,
+            None,
+            None,
+            crate::PeerEthMap::new(),
+        );
+        let mut peerstore = PeerStore::disabled();
+        let control = test_control();
+        let note = |state: &mut SwarmState, peerstore: &mut PeerStore, batch_id| {
+            let (ack_tx, mut ack_rx) = oneshot::channel();
+            handle_control_command(
+                state,
+                peerstore,
+                &control,
+                None,
+                0,
+                ControlCommand::NoteFreshBatch {
+                    batch_id,
+                    ack: ack_tx,
+                },
+            );
+            assert!(matches!(ack_rx.try_recv(), Ok(ControlAck::Ok { .. })));
+        };
+        note(&mut state, &mut peerstore, fresh);
+        let stamp_of = |batch: [u8; 32]| {
+            let mut stamp = [0u8; ant_postage::STAMP_SIZE];
+            stamp[..32].copy_from_slice(&batch);
+            stamp
+        };
+        let lag_until = rejection_lag_deadline(&state, &stamp_of(fresh));
+        let rejected = ant_retrieval::pushsync::PushSyncError::StampRejected {
+            batch_id: fresh,
+            rejections: 3,
+            sample: "invalid stamp: batchstore get: storage: not found".into(),
+        };
+        let exhausted = ant_retrieval::pushsync::PushSyncError::Remote(
+            "exhausted pushsync peers (last: handler: push to closest chunk …: could not push chunk)"
+                .into(),
+        );
+        let now = Instant::now();
+        for e in [&rejected, &exhausted] {
+            assert_eq!(
+                propagation_wait(e, lag_until, now, true),
+                Some(PROPAGATION_RETRY),
+                "a relayed push of the new batch waits out {e}"
+            );
+        }
+        assert_eq!(
+            propagation_wait(&exhausted, lag_until, now, false),
+            None,
+            "a node's own push gets its usual patience for that"
+        );
+        let window = BATCH_PROPAGATION + PROPAGATION_REJECTION_GRACE;
+        assert!(
+            lag_until.is_some_and(|t| t + Duration::from_secs(5) > now + window),
+            "the whole window, counted from the note"
+        );
+        assert_eq!(
+            rejection_lag_deadline(&state, &stamp_of(listed_at_start)),
+            None,
+            "a batch the relay listed at start fails at once, as before"
+        );
+        assert_eq!(state.bought_batches[&fresh].block, None);
+
+        // Noting it again (a reload that re-adds it) keeps the first window.
+        state.bought_batches.get_mut(&fresh).unwrap().registered -=
+            BATCH_PROPAGATION + PROPAGATION_REJECTION_GRACE;
+        note(&mut state, &mut peerstore, fresh);
+        assert_eq!(
+            propagation_wait(
+                &rejected,
+                rejection_lag_deadline(&state, &stamp_of(fresh)),
+                Instant::now(),
+                true
+            ),
+            None,
+            "past the window, a rejection fails the push"
+        );
+    }
+
     /// Bee's window: 10 blocks past creation, plus the 4 its listener
     /// trails the head, at 5 s blocks.
     #[test]
@@ -16097,17 +16250,17 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(60);
         assert_eq!(
-            propagation_wait(&rejected, Some(later), now),
+            propagation_wait(&rejected, Some(later), now, false),
             Some(PROPAGATION_RETRY)
         );
         assert_eq!(
-            propagation_wait(&rejected, Some(now + Duration::from_secs(2)), now),
+            propagation_wait(&rejected, Some(now + Duration::from_secs(2)), now, false),
             Some(Duration::from_secs(2)),
             "never waits past the window"
         );
-        assert_eq!(propagation_wait(&rejected, Some(now), now), None);
-        assert_eq!(propagation_wait(&rejected, None, now), None);
-        assert_eq!(propagation_wait(&other, Some(later), now), None);
+        assert_eq!(propagation_wait(&rejected, Some(now), now, false), None);
+        assert_eq!(propagation_wait(&rejected, None, now, false), None);
+        assert_eq!(propagation_wait(&other, Some(later), now, false), None);
     }
 
     #[test]

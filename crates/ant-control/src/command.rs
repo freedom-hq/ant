@@ -443,6 +443,24 @@ pub enum ControlCommand {
         relay: Option<String>,
         ack: oneshot::Sender<ControlAck>,
     },
+    /// A batch someone else just bought, whose chunks this node will push
+    /// with their owner's stamps: a relay's allowlist gained it while the
+    /// relay runs, and the chain doesn't show it older than bee's window
+    /// (relay mode, issue #346; sent by `ant_gateway::RelayPolicy::watch`,
+    /// which skips a batch `ant_gateway::relay::listed_batch_age` reads
+    /// as settled). For bee's confirmation window,
+    /// counted from now, its stamps' "not found on-chain" rejections are
+    /// read as propagation lag, exactly as for a batch registered with
+    /// `RegisterBatch::bought_at_block`, and a relayed push (`PushChunk`
+    /// or `PushSoc` with `direct`) waits out any failure the same way:
+    /// it waits for the storers to learn the batch instead of failing
+    /// (issue #359). The batch isn't registered for stamping. A batch the
+    /// node already knows as just bought keeps its first window. Acks
+    /// `Ok`.
+    NoteFreshBatch {
+        batch_id: [u8; 32],
+        ack: oneshot::Sender<ControlAck>,
+    },
     /// Install (or replace) the outbound SWAP settlement subsystem on
     /// the running node, so pushsync starts emitting cheques without a
     /// restart. Sent by `ant-ffi` right after it deploys / rediscovers

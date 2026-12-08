@@ -15,6 +15,17 @@
 //! `chunksPerSecond` and `maxChunksPerDay` are optional and override the
 //! relay-wide defaults. The file is re-read when it changes, without a
 //! restart; a file that doesn't parse leaves the previous list in force.
+//! A batch the file gains is usually one bought moments ago, which the
+//! storers refuse as "not found on-chain" until they have synced its
+//! creation block (bee's confirmation window, about 70 s, then 30 s of
+//! grace). The relay's pushes for it wait that window out from just
+//! after the reload, as a node's own pushes do after it buys a batch, instead of
+//! failing (issue #359). They wait out any failure in it, not only a
+//! stamp rejection: while some storers know the batch and others don't,
+//! a walk can also end in exhausted peers or a shallow receipt. A batch
+//! the chain shows was created (or last diluted) longer ago than that
+//! window is already known to the storers and gets no hold
+//! ([`listed_batch_age`]).
 //!
 //! Every pre-signed stamp is checked the way bee's `Stamp.Valid` checks
 //! one, against the listed owner, depth and bucket depth: the signature
@@ -65,8 +76,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ant_control::{ControlAck, ControlCommand};
 use ant_postage::{verify_stamp_owner, MAX_BUCKET_DEPTH, STAMP_SIZE};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::relay_heal::{HealStatus, HealUsage, RelayHeal};
 
@@ -343,21 +356,31 @@ impl RelayPolicy {
         self.heal.get()
     }
 
-    /// Re-read the allowlist if the file changed. On an error the
-    /// previous list stays in force and the error is reported in
-    /// [`RelayPolicy::status`].
-    pub fn reload_if_changed(&self) -> Result<bool, RelayError> {
+    /// Re-read the allowlist if the file changed: `None` if it didn't,
+    /// otherwise the batches the new list has and the previous one
+    /// didn't. On an error the previous list stays in force and the error
+    /// is reported in [`RelayPolicy::status`].
+    pub fn reload_if_changed(&self) -> Result<Option<Vec<[u8; 32]>>, RelayError> {
         let current = self.allow.read().expect("relay allowlist lock").stamp;
         if file_stamp(&self.path).ok() == current && current.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         match read_allowlist(&self.path) {
             Ok(list) => {
                 let n = list.entries.len();
-                *self.allow.write().expect("relay allowlist lock") = Arc::new(list);
+                let mut allow = self.allow.write().expect("relay allowlist lock");
+                let mut added: Vec<[u8; 32]> = list
+                    .entries
+                    .keys()
+                    .filter(|id| !allow.entries.contains_key(*id))
+                    .copied()
+                    .collect();
+                added.sort_unstable();
+                *allow = Arc::new(list);
+                drop(allow);
                 *self.reload_error.lock().expect("relay lock") = None;
-                tracing::info!(target: "ant_gateway", batches = n, "relay allowlist reloaded");
-                Ok(true)
+                tracing::info!(target: "ant_gateway", batches = n, added = added.len(), "relay allowlist reloaded");
+                Ok(Some(added))
             }
             Err(e) => {
                 *self.reload_error.lock().expect("relay lock") = Some(e.to_string());
@@ -367,13 +390,61 @@ impl RelayPolicy {
     }
 
     /// Re-read the allowlist every `every` until the process ends.
-    pub async fn watch(self: Arc<Self>, every: Duration) {
+    ///
+    /// A batch the list gains is usually one its operator bought moments
+    /// ago, which the storers don't know yet: they refuse its stamps as
+    /// "not found on-chain" for bee's confirmation window, about 70 s
+    /// after its creation block (issue #359). Each one is sent to the
+    /// node on `commands` as [`ControlCommand::NoteFreshBatch`], so the
+    /// node's pushes wait that window out, as for a batch it bought
+    /// itself, instead of failing. The window runs from the note, which
+    /// follows the reload (by the age read below, at most
+    /// [`LISTED_AGE_TIMEOUT`]) and so the buy: it never ends early. Batches listed
+    /// when the relay starts aren't sent.
+    ///
+    /// Not every batch an operator adds was just bought. Each one's age
+    /// is asked of `age` first ([`listed_batch_age`] against the node's
+    /// chain RPC, bounded by [`LISTED_AGE_TIMEOUT`]); one the chain shows
+    /// is older than the window isn't sent, so its failures (a genuine
+    /// "not found on-chain" included) answer at once instead of after
+    /// the ~100 s hold. Anything short of that answer (no RPC, a failed
+    /// or stalled read, a batch the backend doesn't show yet) sends it,
+    /// so a lagging RPC never strips the hold from a batch that needs
+    /// it. Each added batch is checked and sent in a task of its own, so
+    /// several added at once don't queue behind each other's reads.
+    pub async fn watch<A, F>(
+        self: Arc<Self>,
+        every: Duration,
+        commands: mpsc::Sender<ControlCommand>,
+        age: A,
+    ) where
+        A: Fn([u8; 32]) -> F + Send + Sync + 'static,
+        F: std::future::Future<Output = ListedBatchAge> + Send + 'static,
+    {
+        let age = Arc::new(age);
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if let Err(e) = self.reload_if_changed() {
-                tracing::warn!(target: "ant_gateway", error = %e, "relay allowlist not reloaded; keeping the previous list");
+            match self.reload_if_changed() {
+                Ok(added) => {
+                    for batch_id in added.unwrap_or_default() {
+                        let (age, commands) = (age.clone(), commands.clone());
+                        tokio::spawn(async move {
+                            match age(batch_id).await {
+                                ListedBatchAge::Settled => {
+                                    tracing::info!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: new batch is settled on chain; its pushes aren't held");
+                                }
+                                ListedBatchAge::Fresh | ListedBatchAge::Unknown => {
+                                    note_fresh_batch(&commands, batch_id).await;
+                                }
+                            }
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "ant_gateway", error = %e, "relay allowlist not reloaded; keeping the previous list");
+                }
             }
         }
     }
@@ -701,6 +772,94 @@ struct EntryFile {
     bucket_depth: u8,
     chunks_per_second: Option<u32>,
     max_chunks_per_day: Option<u64>,
+}
+
+/// How old a batch the allowlist just gained reads on chain
+/// ([`RelayPolicy::watch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListedBatchAge {
+    /// Created (or last diluted) within bee's confirmation window: the
+    /// storers may not know it yet.
+    Fresh,
+    /// Created (or last diluted) longer ago than that window: the storers
+    /// know it (or, for an expired batch, never will again), so holding
+    /// its pushes only delays a real failure.
+    Settled,
+    /// No answer: no chain RPC, a failed or stalled read, or a batch the
+    /// backend doesn't show yet. Taken as fresh.
+    Unknown,
+}
+
+/// Bound on [`listed_batch_age`]'s reads. Short: until they answer, the
+/// batch is listed but not yet held, so its pushes fail as they did
+/// before issue #359.
+pub const LISTED_AGE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Read a newly listed batch's age: its creation (or last dilute) block
+/// against the head, the same comparison `POST /v0/storage/connect`
+/// makes ([`crate::chain::CONNECT_FRESH_BLOCKS`]). Only a positive
+/// answer is [`ListedBatchAge::Settled`]: a zero block (a backend that
+/// hasn't caught up with a buy moments ago, or a batch already removed
+/// from the contract), an error or a read past [`LISTED_AGE_TIMEOUT`] is
+/// [`ListedBatchAge::Unknown`].
+pub async fn listed_batch_age(
+    reader: &dyn crate::chain::ChainReader,
+    batch_id: [u8; 32],
+) -> ListedBatchAge {
+    let read = tokio::time::timeout(LISTED_AGE_TIMEOUT, async {
+        tokio::join!(
+            reader.batch_last_updated_block(batch_id),
+            reader.block_number()
+        )
+    })
+    .await;
+    match read {
+        Ok((Ok(updated), Ok(head))) if updated > 0 => {
+            if head.saturating_sub(updated) < crate::chain::CONNECT_FRESH_BLOCKS {
+                ListedBatchAge::Fresh
+            } else {
+                ListedBatchAge::Settled
+            }
+        }
+        Ok((updated, head)) => {
+            if let Err(e) = updated.as_ref().and(head.as_ref()) {
+                tracing::warn!(target: "ant_gateway", batch = %hex::encode(batch_id), error = %e, "relay: new batch's age unread; holding its pushes as fresh");
+            }
+            ListedBatchAge::Unknown
+        }
+        Err(_) => {
+            tracing::warn!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: new batch's age read timed out; holding its pushes as fresh");
+            ListedBatchAge::Unknown
+        }
+    }
+}
+
+/// [`listed_batch_age`] against `handle`'s chain RPC, read live (the
+/// chain context can arrive after the relay starts):
+/// [`ListedBatchAge::Unknown`] without one.
+pub async fn listed_batch_age_via(
+    handle: &crate::GatewayHandle,
+    batch_id: [u8; 32],
+) -> ListedBatchAge {
+    match handle.chain() {
+        Some(chain) => listed_batch_age(chain.reader.as_ref(), batch_id).await,
+        None => ListedBatchAge::Unknown,
+    }
+}
+
+/// Tell the node a newly listed batch may not have reached the storers
+/// yet ([`RelayPolicy::watch`]). Best-effort: without it, a push the
+/// storers refuse fails and its client retries it.
+async fn note_fresh_batch(commands: &mpsc::Sender<ControlCommand>, batch_id: [u8; 32]) {
+    let (ack, answer) = oneshot::channel();
+    let cmd = ControlCommand::NoteFreshBatch { batch_id, ack };
+    let noted =
+        commands.send(cmd).await.is_ok() && matches!(answer.await, Ok(ControlAck::Ok { .. }));
+    if noted {
+        tracing::info!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: new batch; pushes wait for the storers to learn it");
+    } else {
+        tracing::warn!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: the node didn't take the new batch; its first pushes may fail until the storers learn it");
+    }
 }
 
 fn read_allowlist(path: &Path) -> Result<Allowlist, RelayError> {
@@ -1042,7 +1201,7 @@ mod tests {
         let (mut a, mut b, c) = (Batch::new(1), Batch::new(2), Batch::new(3));
         let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
         let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
-        assert!(!policy.reload_if_changed().unwrap());
+        assert_eq!(policy.reload_if_changed().unwrap(), None);
 
         // Swap a for b and c. The length changes, so the change is seen
         // even within the file system's timestamp resolution.
@@ -1050,7 +1209,10 @@ mod tests {
             &dir,
             &format!(r#"{{ "batches": [ {}, {} ] }}"#, b.entry(), c.entry()),
         );
-        assert!(policy.reload_if_changed().unwrap());
+        // The reload names the batches it added.
+        let mut added = vec![b.id, c.id];
+        added.sort_unstable();
+        assert_eq!(policy.reload_if_changed().unwrap(), Some(added));
         assert_eq!(
             policy.admit(&address(1), &a.stamp(&address(1)), &[]).err(),
             Some(RelayReject::NotListed)
@@ -1067,6 +1229,169 @@ mod tests {
             .is_ok());
         assert!(policy.status().allowlist.reload_error.is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A batch the allowlist gains while the relay runs is sent to the
+    /// node as fresh, so its pushes wait for the storers to learn it
+    /// (#359); the batches listed at start, a broken file and a batch the
+    /// chain shows is settled (R1-M3) aren't. One whose age can't be
+    /// read is sent.
+    #[tokio::test]
+    async fn the_watch_tells_the_node_about_newly_listed_batches() {
+        let dir = tmpdir("watch");
+        let (a, b, old, unread) = (Batch::new(1), Batch::new(2), Batch::new(3), Batch::new(4));
+        let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        let (tx, mut rx) = mpsc::channel(8);
+        let (old_id, unread_id) = (old.id, unread.id);
+        let age = move |id: [u8; 32]| async move {
+            if id == old_id {
+                ListedBatchAge::Settled
+            } else if id == unread_id {
+                ListedBatchAge::Unknown
+            } else {
+                ListedBatchAge::Fresh
+            }
+        };
+        let watch = tokio::spawn(policy.clone().watch(Duration::from_millis(20), tx, age));
+        async fn next(rx: &mut mpsc::Receiver<ControlCommand>) -> Option<[u8; 32]> {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ControlCommand::NoteFreshBatch { batch_id, ack })) => {
+                    let _ = ack.send(ControlAck::Ok {
+                        message: String::new(),
+                    });
+                    Some(batch_id)
+                }
+                Ok(Some(_)) => panic!("unexpected command"),
+                Ok(None) | Err(_) => None,
+            }
+        }
+        // Nothing for the list the relay started with.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        assert_eq!(next(&mut rx).await, Some(b.id));
+
+        // A broken file, then the same list again: nothing new.
+        write(&dir, "{ not json");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {},  {} ] }}"#, b.entry(), a.entry()),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(policy.status().allowlist.reload_error.is_none());
+
+        // An old batch added beside one whose age is unread: only the
+        // unread one is held.
+        write(
+            &dir,
+            &format!(
+                r#"{{ "batches": [ {}, {}, {}, {} ] }}"#,
+                a.entry(),
+                b.entry(),
+                old.entry(),
+                unread.entry()
+            ),
+        );
+        assert_eq!(next(&mut rx).await, Some(unread.id));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rx.try_recv().is_err(), "the settled batch isn't held");
+        watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A chain whose batch reads are scripted per test.
+    struct AgeChain {
+        updated: Result<u64, String>,
+        head: Result<u64, String>,
+        stall: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::chain::ChainReader for AgeChain {
+        async fn block_number(&self) -> Result<u64, String> {
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            self.head.clone()
+        }
+        async fn batch_last_updated_block(&self, _batch_id: [u8; 32]) -> Result<u64, String> {
+            self.updated.clone()
+        }
+        async fn current_price(&self) -> Result<u128, String> {
+            Err("unused".into())
+        }
+        async fn total_amount(&self) -> Result<u128, String> {
+            Err("unused".into())
+        }
+        async fn bzz_balance(&self, _who: [u8; 20]) -> Result<u128, String> {
+            Err("unused".into())
+        }
+        async fn native_balance(&self, _who: [u8; 20]) -> Result<u128, String> {
+            Err("unused".into())
+        }
+        async fn chequebook_balance(&self, _chequebook: [u8; 20]) -> Result<u128, String> {
+            Err("unused".into())
+        }
+        async fn chequebook_total_paid_out(&self, _chequebook: [u8; 20]) -> Result<u128, String> {
+            Err("unused".into())
+        }
+    }
+
+    /// R1-M3: only a batch the chain shows is older than bee's window is
+    /// settled; anything the chain can't answer is held as fresh, and a
+    /// stalled read gives up within its bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_listed_batch_is_settled_only_on_the_chains_word() {
+        let id = [9u8; 32];
+        let fresh_blocks = crate::chain::CONNECT_FRESH_BLOCKS;
+        let age = |updated, head| async move {
+            let chain = AgeChain {
+                updated,
+                head,
+                stall: false,
+            };
+            listed_batch_age(&chain, id).await
+        };
+        assert_eq!(age(Ok(1000), Ok(1003)).await, ListedBatchAge::Fresh);
+        assert_eq!(
+            age(Ok(1000), Ok(1000 + fresh_blocks - 1)).await,
+            ListedBatchAge::Fresh
+        );
+        assert_eq!(
+            age(Ok(1000), Ok(1000 + fresh_blocks)).await,
+            ListedBatchAge::Settled
+        );
+        assert_eq!(age(Ok(1000), Ok(900_000)).await, ListedBatchAge::Settled);
+        // A backend that hasn't caught up with the buy, or a batch gone
+        // from the contract: no creation block to judge by.
+        assert_eq!(age(Ok(0), Ok(900_000)).await, ListedBatchAge::Unknown);
+        assert_eq!(
+            age(Err("rpc down".into()), Ok(900_000)).await,
+            ListedBatchAge::Unknown
+        );
+        assert_eq!(
+            age(Ok(1000), Err("rpc down".into())).await,
+            ListedBatchAge::Unknown
+        );
+
+        let stalled = AgeChain {
+            updated: Ok(1000),
+            head: Ok(900_000),
+            stall: true,
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            listed_batch_age(&stalled, id).await,
+            ListedBatchAge::Unknown
+        );
+        assert_eq!(started.elapsed(), LISTED_AGE_TIMEOUT);
     }
 
     /// R1-F1: a chunk and stamp seen on the network, replayed, is pushed

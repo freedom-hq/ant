@@ -51,7 +51,7 @@ const CONNECT_UNSEEN_DELAY: Duration = Duration::from_secs(5);
 /// on-chain" as propagation lag, as it does after its own buy. Bee's
 /// confirmation window: 10 blocks past creation plus the 4 its listener
 /// trails the head (`BATCH_PROPAGATION` in `ant-p2p`).
-const CONNECT_FRESH_BLOCKS: u64 = 10 + 4;
+pub(crate) const CONNECT_FRESH_BLOCKS: u64 = 10 + 4;
 
 /// Bound on `POST /v0/storage/connect`'s best-effort age reads (the
 /// batch's creation block and the head), counted from when they start,
