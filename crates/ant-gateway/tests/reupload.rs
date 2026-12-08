@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ant_control::{ControlAck, ControlCommand};
+use ant_gateway::relay::RelayReject;
+use ant_retrieval::pushsync::PushSyncError;
+use ant_retrieval::relay_client::RelayError;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::{body_bytes, router_with_dispatcher, send};
@@ -45,6 +48,13 @@ struct Node {
     fail_always: HashMap<[u8; 32], String>,
     /// Chunks the store doesn't hold.
     missing: HashSet<[u8; 32]>,
+    /// Chunks whose next reads answer `NotReady`, one per read.
+    not_ready: Mutex<HashMap<[u8; 32], u32>>,
+    /// Every chunk read, in order.
+    reads: Mutex<Vec<[u8; 32]>>,
+    /// When set, every push waits for a permit, so a test can act while
+    /// a re-upload is in flight.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Node {
@@ -63,6 +73,12 @@ impl Node {
         }
         ControlAck::ChunkUploaded {
             reference: format!("0x{}", hex::encode(address)),
+        }
+    }
+
+    async fn pass_gate(&self) {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
         }
     }
 
@@ -91,7 +107,18 @@ fn router(node: Arc<Node>) -> axum::Router {
                     let _ = ack.send(reply);
                 }
                 ControlCommand::GetChunkRaw { reference, ack, .. } => {
+                    node.reads.lock().unwrap().push(reference);
+                    let not_ready = match node.not_ready.lock().unwrap().get_mut(&reference) {
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
+                            true
+                        }
+                        _ => false,
+                    };
                     let reply = match node.chunks.get(&reference) {
+                        _ if not_ready => ControlAck::NotReady {
+                            message: "no peer could serve the chunk yet".into(),
+                        },
                         Some(wire) if !node.missing.contains(&reference) => {
                             ControlAck::Bytes { data: wire.clone() }
                         }
@@ -110,6 +137,7 @@ fn router(node: Arc<Node>) -> axum::Router {
                     ack,
                     ..
                 } => {
+                    node.pass_gate().await;
                     let mut span = [0u8; 8];
                     span.copy_from_slice(&wire[..8]);
                     let address = ant_crypto::bmt::bmt_hash_with_span(&span, &wire[8..]).unwrap();
@@ -131,6 +159,7 @@ fn router(node: Arc<Node>) -> axum::Router {
                     ack,
                     ..
                 } => {
+                    node.pass_gate().await;
                     let reply = node.push(Push {
                         address,
                         soc: true,
@@ -399,18 +428,112 @@ async fn a_relay_quota_that_is_spent_stops_the_re_upload() {
         fail_always: site
             .chunks
             .keys()
-            .map(|a| {
-                (
-                    *a,
-                    "relay refused (UNAVAILABLE): daily quota for this batch is used up"
-                        .to_string(),
-                )
-            })
+            .map(|a| (*a, relay_refused(RelayReject::QuotaUsed)))
             .collect(),
         ..Node::default()
     });
     let resp = send(router(node), put(site.root, BATCH, None)).await;
     assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(
+        json(resp).await["message"],
+        "re-upload stopped: relay refused the chunk: relay quota for this batch is used up for today"
+    );
+}
+
+/// What the node answers a push the batch's relay refuses: the relay's
+/// reply wrapped by its client.
+fn relay_refused(why: RelayReject) -> String {
+    RelayError::Refused(why.reply().into()).to_string()
+}
+
+/// Every chunk of `site` answers every push with `message`.
+fn failing_everywhere(site: &Site, message: &str) -> HashMap<[u8; 32], String> {
+    site.chunks
+        .keys()
+        .map(|a| (*a, message.to_string()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_batch_its_relay_does_not_list_stops_the_re_upload() {
+    let site = site();
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        fail_always: failing_everywhere(&site, &relay_refused(RelayReject::NotListed)),
+        ..Node::default()
+    });
+    let resp = send(router(node.clone()), put(site.root, BATCH, None)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json(resp).await["message"],
+        "re-upload stopped: relay refused the chunk: batch not accepted by this relay"
+    );
+    assert!(node.pushes().len() <= 32, "no retries");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_the_storers_reject_as_not_on_chain_stops_after_one_round_of_retries() {
+    let site = site();
+    // The node's message, as `behaviour.rs` wraps the pushsync error.
+    let phantom = format!(
+        "pushsync: {}",
+        PushSyncError::StampRejected {
+            batch_id: BATCH,
+            rejections: 3,
+            sample: "batch not found".into(),
+        }
+    );
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        fail_always: failing_everywhere(&site, &phantom),
+        ..Node::default()
+    });
+    let start = tokio::time::Instant::now();
+    let resp = send(router(node.clone()), put(site.root, BATCH, None)).await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        json(resp).await["message"],
+        format!("re-upload stopped: {phantom}")
+    );
+    // One round: each chunk in flight gets its retries (a batch bought
+    // elsewhere moments ago answers the same for about a minute), then
+    // the first to run out ends the run instead of every chunk paying
+    // its own 100 s.
+    assert!(start.elapsed() < std::time::Duration::from_secs(101));
+    assert!(node.pushes().len() <= 32 * 4, "{}", node.pushes().len());
+}
+
+#[tokio::test]
+async fn an_issuer_that_fails_stops_the_re_upload_without_calling_the_batch_full() {
+    let site = site();
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        fail_always: failing_everywhere(
+            &site,
+            "stamp issue failed: stamp sidecar unusable: permission denied",
+        ),
+        ..Node::default()
+    });
+    let resp = send(router(node.clone()), put(site.root, BATCH, None)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        json(resp).await["message"],
+        "re-upload stopped: stamp issue failed: stamp sidecar unusable: permission denied"
+    );
+    assert!(node.pushes().len() <= 32, "no retries");
+
+    // A full bucket from the issuer is still a full batch.
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        fail_always: failing_everywhere(&site, "stamp issue failed: bucket full"),
+        ..Node::default()
+    });
+    let resp = send(router(node), put(site.root, BATCH, None)).await;
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(
+        json(resp).await["message"],
+        "batch is overissued: stamp issue failed: bucket full"
+    );
 }
 
 #[tokio::test]
@@ -470,6 +593,53 @@ async fn a_missing_leaf_is_counted_and_the_rest_still_go_out() {
         "{message}"
     );
     assert_eq!(node.pushes().len(), site.chunks.len() - 1);
+    let reads = node.reads.lock().unwrap().clone();
+    assert_eq!(
+        reads.iter().filter(|a| **a == leaf).count(),
+        1,
+        "a corroborated miss isn't retried"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leaf_read_that_fails_is_retried_until_it_lands() {
+    let site = site();
+    let leaf = *site.file.iter().find(|a| **a != site.file_root).unwrap();
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        not_ready: Mutex::new(HashMap::from([(leaf, 2)])),
+        ..Node::default()
+    });
+    let resp = send(router(node.clone()), put(site.root, BATCH, None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let reads = node.reads.lock().unwrap().clone();
+    assert_eq!(reads.iter().filter(|a| **a == leaf).count(), 3);
+    assert_eq!(node.pushes().len(), site.chunks.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leaf_read_that_never_lands_is_counted_after_its_retries() {
+    let site = site();
+    let leaf = *site.file.iter().find(|a| **a != site.file_root).unwrap();
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        not_ready: Mutex::new(HashMap::from([(leaf, u32::MAX)])),
+        ..Node::default()
+    });
+    let resp = send(router(node.clone()), put(site.root, BATCH, None)).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let message = json(resp).await["message"].as_str().unwrap().to_string();
+    assert!(message.contains("1 of"), "{message}");
+    assert!(
+        message.contains("not held locally or retrievable: no peer could serve"),
+        "{message}"
+    );
+    let reads = node.reads.lock().unwrap().clone();
+    assert_eq!(
+        reads.iter().filter(|a| **a == leaf).count(),
+        4,
+        "1 + 3 retries"
+    );
 }
 
 #[tokio::test]
@@ -482,4 +652,83 @@ async fn an_unknown_tag_is_404() {
     let resp = send(router(node.clone()), put(site.root, BATCH, Some(4242))).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert_eq!(node.pushes(), Vec::<Push>::new());
+}
+
+#[tokio::test]
+async fn a_tag_that_is_not_a_number_is_400() {
+    let site = site();
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        ..Node::default()
+    });
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/stewardship/{}", hex::encode(site.root)))
+        .header("swarm-postage-batch-id", hex::encode(BATCH))
+        .header("swarm-tag", "abc")
+        .body(Body::empty())
+        .unwrap();
+    let resp = send(router(node.clone()), req).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(node.pushes(), Vec::<Push>::new());
+}
+
+#[tokio::test]
+async fn a_tag_a_re_upload_is_using_is_409_and_keeps_its_counters() {
+    let site = site();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        gate: Some(gate.clone()),
+        ..Node::default()
+    });
+    let router = router(node.clone());
+    let uid = new_tag(&router).await;
+    let n = site.chunks.len() as u64;
+
+    let first = tokio::spawn(send(router.clone(), put(site.root, BATCH, Some(uid))));
+    // Wait until the walk is done and the pushes are held at the gate.
+    while tag(&router, uid).await["split"] != n {
+        tokio::task::yield_now().await;
+    }
+
+    let resp = send(router.clone(), put(site.root, BATCH, Some(uid))).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(json(resp).await["message"], "tag in use");
+    let t = tag(&router, uid).await;
+    assert_eq!(
+        (t["split"].clone(), t["sent"].clone()),
+        (n.into(), 0.into())
+    );
+
+    gate.add_permits(10_000);
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(tag(&router, uid).await["sent"], n);
+
+    // Released once the run ends: the tag takes another re-upload.
+    let resp = send(router.clone(), put(site.root, BATCH, Some(uid))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_re_upload_that_times_out_releases_its_tag() {
+    let site = site();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let node = Arc::new(Node {
+        chunks: site.chunks.clone(),
+        gate: Some(gate.clone()),
+        ..Node::default()
+    });
+    let router = router(node.clone());
+    let uid = new_tag(&router).await;
+
+    let mut req = put(site.root, BATCH, Some(uid));
+    req.headers_mut()
+        .insert("swarm-chunk-retrieval-timeout", "5s".parse().unwrap());
+    let resp = send(router.clone(), req).await;
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    gate.add_permits(10_000);
+    let resp = send(router.clone(), put(site.root, BATCH, Some(uid))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }

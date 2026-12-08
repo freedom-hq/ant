@@ -24,7 +24,6 @@
 use std::time::Duration;
 
 use ant_control::{ActiveRequestGuard, ControlAck, ControlCommand, GatewayRequestKind};
-use ant_retrieval::ChunkFetcher;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -33,13 +32,15 @@ use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::act::CommandFetcher;
+use crate::chunk_stream::tag_from_request;
 use crate::error::json_error;
 use crate::handle::GatewayHandle;
 use crate::retrieval::{
     echo_tag_headers, json_response, node_unavailable, parse_postage_batch_header, parse_reference,
-    request_timeout, requested_tag, CHUNK_REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
+    request_timeout, upload_error_status, CHUNK_REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
     MAX_REQUEST_TIMEOUT,
 };
+use crate::tags::TagClaimError;
 
 /// EIP-55 checksummed rendering of a 20-byte Ethereum address — the
 /// exact format Go's `common.Address.Hex()` produces for bee's
@@ -307,14 +308,19 @@ fn stewardship_stamps_body(view: &ant_control::StewardshipStampsView) -> serde_j
 /// of bee:
 /// * `swarm-tag: <uid>` (a tag from `POST /tags`) reports progress while
 ///   it runs: `split` is the chunk count once the walk is done, `sent` /
-///   `synced` count the chunks pushed. An unknown uid is `404 "tag not
-///   found"`.
+///   `synced` count the chunks pushed. A uid that isn't a number is
+///   `400`, an unknown one `404 "tag not found"`, and one another
+///   re-upload or a `/chunks/stream` session is using `409 "tag in
+///   use"`: the re-upload resets the tag's counters.
 /// * `swarm-chunk-retrieval-timeout` bounds the whole re-upload; the
 ///   default is [`REUPLOAD_TIMEOUT`].
 ///
 /// Answers: `200 {"code":200,"message":"OK"}` (bee's `jsonhttp.OK`) once
-/// every chunk was pushed; `422` for a batch the node can't stamp with,
-/// `402` for a full or exhausted one, `503` with no stamp issuers;
+/// every chunk was pushed. A batch that can't take the stamps stops the
+/// re-upload: `422` for one the node can't stamp with or the storers
+/// reject as not on chain, `402` for a full one or a spent relay quota,
+/// `400` for one its relay refuses otherwise, `503` with no stamp
+/// issuers, `502` when the node's issuer fails ([`batch_error_status`]).
 /// `500 "re-upload failed: …"` when the walk failed or some chunks
 /// weren't pushed after their retries (how many, and the first error).
 /// Running it again resumes: a chunk the batch already stamped keeps its
@@ -334,12 +340,18 @@ pub async fn stewardship_put(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let tag = requested_tag(&headers);
-    if let Some(uid) = tag {
-        if handle.tags.get(uid).is_none() {
-            return json_error(StatusCode::NOT_FOUND, "tag not found");
-        }
-    }
+    let tag = match tag_from_request(&headers, None) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    // Claimed before the walk, so two re-uploads can't both pass the
+    // check; released when the claim drops, also on a timeout or a
+    // client that goes away.
+    let claim = match tag.map(|uid| handle.tags.claim_reupload(uid)).transpose() {
+        Ok(c) => c,
+        Err(TagClaimError::Unknown) => return json_error(StatusCode::NOT_FOUND, "tag not found"),
+        Err(TagClaimError::InUse) => return json_error(StatusCode::CONFLICT, "tag in use"),
+    };
 
     let timeout = request_timeout(&headers, REUPLOAD_TIMEOUT);
     let guard = handle.activity.begin(
@@ -379,6 +391,7 @@ pub async fn stewardship_put(
     if let Some(uid) = tag {
         echo_tag_headers(uid, &mut resp);
     }
+    drop(claim);
     resp
 }
 
@@ -390,9 +403,13 @@ pub(crate) const REUPLOAD_TIMEOUT: Duration = MAX_REQUEST_TIMEOUT;
 /// Chunks of one re-upload in flight at once: the gateway's upload width.
 const REUPLOAD_CONCURRENCY: usize = 32;
 
-/// Waits before a failed chunk's 2nd, 3rd and 4th push. They add up to
-/// more than the minute or so storers take to learn a batch bought
-/// moments ago (#359), so a re-upload right after the buy gets through.
+/// Waits before a failed chunk's 2nd, 3rd and 4th push, and separately
+/// before its 2nd, 3rd and 4th read: 100 s each, so one chunk takes at
+/// most about 200 s of waits plus its tries. A batch this node bought is
+/// held through the storers' propagation window by the node itself;
+/// these waits add up to more than the minute or so storers take to
+/// learn a batch bought moments ago elsewhere (#359), so that re-upload
+/// gets through too before a "not found on-chain" counts as final.
 const REUPLOAD_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
@@ -407,7 +424,8 @@ const REUPLOAD_MAX_FILE_BYTES: usize = 16 * 1024 * 1024 * 1024;
 #[derive(Debug)]
 pub(crate) enum ReuploadError {
     /// The batch can't take these stamps: every chunk would fail the same
-    /// way, so the re-upload stops at the first. Carries the node's message.
+    /// way, so the re-upload stops at the first ([`is_batch_error`]).
+    /// Carries the node's message.
     Batch(String),
     /// The tree couldn't be walked (a manifest or interior chunk is
     /// neither held locally nor retrievable).
@@ -448,40 +466,69 @@ impl ReuploadError {
     }
 }
 
-/// Bee's `stewardshipPutHandler` mappings for a batch that can't stamp:
-/// unusable or unknown → 422, full → 402, no issuers → 503. A relay's
-/// exhausted daily quota is a full batch too.
+/// What a re-upload's batch error answers. Bee's `stewardshipPutHandler`
+/// for its own cases (unknown or unusable → 422, no issuers → 503), and
+/// [`upload_error_status`], what an upload of the same chunk would get,
+/// for the rest: a full bucket or a spent relay quota → 402, a batch the
+/// relay refuses otherwise → 400, one the storers reject as not on chain
+/// → 422, a failing issuer (`stamp issue failed: …`, e.g. an unusable
+/// stamp sidecar) → 502.
 fn batch_error_status(message: &str) -> StatusCode {
-    if message.starts_with("uploads not configured") {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else if message.contains("not usable") || message.contains("does not exist") {
+    if is_unknown_batch(message) {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
-        StatusCode::PAYMENT_REQUIRED
+        upload_error_status(message)
     }
 }
 
+/// The message for [`batch_error_status`]: bee's for its cases, the
+/// node's own otherwise, so an issuer failure doesn't read as a full
+/// batch.
 fn batch_error_message(message: &str) -> String {
     if message.starts_with("uploads not configured") {
         message.to_string()
-    } else if message.contains("not usable") || message.contains("does not exist") {
+    } else if is_unknown_batch(message) {
         "batch not usable yet or does not exist".to_string()
-    } else {
+    } else if is_overissued(message) {
         format!("batch is overissued: {message}")
+    } else {
+        format!("re-upload stopped: {message}")
     }
 }
 
-/// A push error no retry can fix: the batch itself can't stamp (unknown,
-/// unusable, a full bucket on an immutable batch, a broken issuer) or its
-/// relay's daily quota is spent.
+/// No issuer for the batch, or one not usable yet.
+fn is_unknown_batch(message: &str) -> bool {
+    !message.starts_with("uploads not configured")
+        && (message.contains("not usable") || message.contains("does not exist"))
+}
+
+/// A full bucket on an immutable batch.
+fn is_overissued(message: &str) -> bool {
+    message.contains("overissued")
+        || message.contains("saturated")
+        || message.contains("bucket full")
+}
+
+/// A push error no retry can fix, which ends the whole re-upload: the
+/// batch itself can't stamp (unknown, unusable, a full bucket on an
+/// immutable batch, a broken issuer) or its relay refuses the chunk
+/// (not on its list, a spent daily quota, a stamp it won't take — all
+/// fatal for upload jobs too).
 fn is_batch_error(message: &str) -> bool {
     message.starts_with("uploads not configured")
-        || message.contains("not usable")
-        || message.contains("saturated")
-        || message.contains("overissued")
-        || message.contains("bucket full")
+        || is_unknown_batch(message)
+        || is_overissued(message)
         || message.starts_with("stamp issue failed")
-        || (message.starts_with("relay refused") && message.contains("quota"))
+        || message.starts_with("relay refused")
+}
+
+/// The storers reject the batch as not on chain. Final for a batch this
+/// node bought once its propagation window is over (the node waits out
+/// the window itself), but a batch bought elsewhere moments ago gets the
+/// same answer for about a minute: only a chunk that still gets it after
+/// all its retries ends the re-upload.
+fn is_phantom_batch(message: &str) -> bool {
+    message.contains("rejected by") && message.contains("not found on-chain")
 }
 
 /// Re-upload the tree under `reference` with stamps of `batch_id`.
@@ -501,11 +548,14 @@ fn is_batch_error(message: &str) -> bool {
 ///   (relay upload mode, #345), and held through a just-bought batch's
 ///   propagation window. Direct pushes want a receipt from the chunk's
 ///   own neighbourhood, as upload jobs do.
-/// * **Failures:** a batch that can't stamp ends the re-upload at once.
-///   Any other failure is retried after [`REUPLOAD_RETRY_DELAYS`]; a
+/// * **Failures:** a batch that can't stamp ends the re-upload at once
+///   ([`is_batch_error`]); storers rejecting it as not on chain end it
+///   once a chunk got that answer through all its retries. Any other
+///   failed push or read is retried after [`REUPLOAD_RETRY_DELAYS`]; a
 ///   chunk that still fails is counted, and the rest go on. A chunk
 ///   missing locally and from the network fails the walk if it is a
-///   manifest or interior node, and is counted if it is a leaf.
+///   manifest or interior node, and is counted if it is a leaf (a
+///   corroborated miss isn't retried).
 ///
 /// Returns the number of chunks pushed.
 pub(crate) async fn reupload(
@@ -528,9 +578,8 @@ pub(crate) async fn reupload(
     }
     guard.update(0, total, 0, 0);
 
-    let fetcher = &fetcher;
     let mut pushes = futures::stream::iter(addrs)
-        .map(|addr| async move { (addr, reupload_chunk(handle, fetcher, addr, batch_id).await) })
+        .map(|addr| async move { (addr, reupload_chunk(handle, addr, batch_id).await) })
         .buffer_unordered(REUPLOAD_CONCURRENCY);
     let (mut done, mut failed, mut bytes) = (0u64, 0u64, 0u64);
     let mut first_failure: Option<String> = None;
@@ -607,14 +656,10 @@ enum ChunkFailure {
 /// [`reupload`] describes. Returns the chunk's wire length.
 async fn reupload_chunk(
     handle: &GatewayHandle,
-    fetcher: &CommandFetcher,
     addr: [u8; 32],
     batch_id: [u8; 32],
 ) -> Result<u64, ChunkFailure> {
-    let wire = fetcher
-        .fetch(addr)
-        .await
-        .map_err(|e| ChunkFailure::Chunk(format!("not held locally or retrievable: {e}")))?;
+    let wire = read_chunk_retrying(handle, addr).await?;
     let soc = if ant_crypto::cac_valid(&addr, &wire) {
         false
     } else if ant_crypto::soc_valid(&addr, &wire) {
@@ -635,8 +680,77 @@ async fn reupload_chunk(
         };
         match delays.next() {
             Some(delay) => tokio::time::sleep(*delay).await,
+            None if is_phantom_batch(&message) => return Err(ChunkFailure::Batch(message)),
             None => return Err(ChunkFailure::Chunk(message)),
         }
+    }
+}
+
+/// Read `addr` through the node's chunk store (local copy first, the
+/// network otherwise), retrying a failed read after
+/// [`REUPLOAD_RETRY_DELAYS`]. A corroborated miss (`NotFound`) is the
+/// network's answer and isn't retried.
+async fn read_chunk_retrying(
+    handle: &GatewayHandle,
+    addr: [u8; 32],
+) -> Result<Vec<u8>, ChunkFailure> {
+    let mut delays = REUPLOAD_RETRY_DELAYS.iter();
+    loop {
+        let message = match read_once(handle, addr).await {
+            Ok(wire) => return Ok(wire),
+            Err(ReadError::NodeGone) => return Err(ChunkFailure::NodeGone),
+            Err(ReadError::Missing(m)) => {
+                return Err(ChunkFailure::Chunk(format!(
+                    "not held locally or retrievable: {m}"
+                )))
+            }
+            Err(ReadError::Failed(m)) => m,
+        };
+        match delays.next() {
+            Some(delay) => tokio::time::sleep(*delay).await,
+            None => {
+                return Err(ChunkFailure::Chunk(format!(
+                    "not held locally or retrievable: {message}"
+                )))
+            }
+        }
+    }
+}
+
+enum ReadError {
+    /// A corroborated miss: no copy locally, and the network agrees.
+    Missing(String),
+    /// Anything else (not ready, timed out, an error): worth a retry.
+    Failed(String),
+    NodeGone,
+}
+
+/// One `GetChunkRaw` of a re-upload, keeping the ack's kind (the walk's
+/// [`CommandFetcher`] folds them into one message).
+async fn read_once(handle: &GatewayHandle, addr: [u8; 32]) -> Result<Vec<u8>, ReadError> {
+    let (ack_tx, ack_rx) = oneshot::channel::<ControlAck>();
+    // Content being moved to a new batch is expected to exist: no
+    // fast-miss fan-out (issue #146).
+    let cmd = ControlCommand::GetChunkRaw {
+        reference: addr,
+        fast_miss: false,
+        bypass_cache: false,
+        ack: ack_tx,
+    };
+    if handle.commands.send(cmd).await.is_err() {
+        return Err(ReadError::NodeGone);
+    }
+    match tokio::time::timeout(CHUNK_REQUEST_TIMEOUT, ack_rx).await {
+        Ok(Ok(ControlAck::Bytes { data })) => Ok(data),
+        Ok(Ok(ControlAck::NotFound { message })) => Err(ReadError::Missing(message)),
+        Ok(Ok(ControlAck::NotReady { message } | ControlAck::Error { message })) => {
+            Err(ReadError::Failed(message))
+        }
+        Ok(Ok(other)) => Err(ReadError::Failed(format!(
+            "unexpected ack from GetChunkRaw: {other:?}"
+        ))),
+        Ok(Err(_)) => Err(ReadError::NodeGone),
+        Err(_) => Err(ReadError::Failed("chunk fetch timed out".into())),
     }
 }
 

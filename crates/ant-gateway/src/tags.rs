@@ -24,7 +24,7 @@
 //! `{"code":200,"message":"ok"}` or 404 `"tag not present"`.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -50,6 +50,53 @@ struct Tag {
     synced: u64,
     address: Option<[u8; 32]>,
     started_at: String,
+    /// Open legacy chunk-stream sessions counting onto this tag; see
+    /// [`TagRegistry::hold`].
+    holds: u32,
+    /// A `PUT /stewardship` re-upload owns the counters; see
+    /// [`TagRegistry::claim_reupload`].
+    reupload: bool,
+}
+
+/// Why [`TagRegistry::hold`] or [`TagRegistry::claim_reupload`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagClaimError {
+    /// No tag with that uid.
+    Unknown,
+    /// A re-upload runs on the tag, or (for a re-upload's claim) another
+    /// session is counting onto it.
+    InUse,
+}
+
+/// A tag held by a running session; dropping it releases the tag.
+#[derive(Debug)]
+pub struct TagHold {
+    registry: Arc<TagRegistry>,
+    uid: u32,
+    exclusive: bool,
+}
+
+impl TagHold {
+    #[must_use]
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+}
+
+impl Drop for TagHold {
+    fn drop(&mut self) {
+        // Don't panic in drop on a poisoned lock: the tag just stays held.
+        let Ok(mut inner) = self.registry.inner.lock() else {
+            return;
+        };
+        if let Some(tag) = inner.tags.get_mut(&self.uid) {
+            if self.exclusive {
+                tag.reupload = false;
+            } else {
+                tag.holds = tag.holds.saturating_sub(1);
+            }
+        }
+    }
 }
 
 /// bee-shaped tag JSON body. Field names, casing, and the field *set*
@@ -169,6 +216,46 @@ impl TagRegistry {
             tag.sent += n;
             tag.synced += n;
         }
+    }
+
+    /// Hold `uid` for a session that adds to its counters while it runs
+    /// (the legacy `/chunks/stream`). Several sessions may hold one tag;
+    /// a re-upload running on it refuses the hold, since it resets the
+    /// counters. Released when the [`TagHold`] drops.
+    pub fn hold(self: &Arc<Self>, uid: u32) -> Result<TagHold, TagClaimError> {
+        let mut inner = self.inner.lock().expect("tag registry poisoned");
+        let tag = inner.tags.get_mut(&uid).ok_or(TagClaimError::Unknown)?;
+        if tag.reupload {
+            return Err(TagClaimError::InUse);
+        }
+        tag.holds += 1;
+        Ok(TagHold {
+            registry: Arc::clone(self),
+            uid,
+            exclusive: false,
+        })
+    }
+
+    /// Claim `uid` for one `PUT /stewardship` re-upload, which resets its
+    /// counters and counts its own pushes: refused while another
+    /// re-upload or a chunk-stream session uses the tag. Released when
+    /// the [`TagHold`] drops, so a re-upload that times out or whose
+    /// client goes away frees the tag too.
+    ///
+    /// The synchronous upload routes (`/bzz`, `/bytes`, `/chunks`,
+    /// `/soc`) don't hold their tag: they only write it once, when done.
+    pub fn claim_reupload(self: &Arc<Self>, uid: u32) -> Result<TagHold, TagClaimError> {
+        let mut inner = self.inner.lock().expect("tag registry poisoned");
+        let tag = inner.tags.get_mut(&uid).ok_or(TagClaimError::Unknown)?;
+        if tag.reupload || tag.holds > 0 {
+            return Err(TagClaimError::InUse);
+        }
+        tag.reupload = true;
+        Ok(TagHold {
+            registry: Arc::clone(self),
+            uid,
+            exclusive: true,
+        })
     }
 
     /// Start a `PUT /stewardship` re-upload on an existing tag: `total`
@@ -401,6 +488,34 @@ pub async fn patch_tag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_re_upload_claims_its_tag_alone_until_it_drops() {
+        let reg = Arc::new(TagRegistry::new());
+        let uid = reg.create();
+        assert_eq!(reg.claim_reupload(999).unwrap_err(), TagClaimError::Unknown);
+
+        let claim = reg.claim_reupload(uid).unwrap();
+        assert_eq!(claim.uid(), uid);
+        assert_eq!(reg.claim_reupload(uid).unwrap_err(), TagClaimError::InUse);
+        assert_eq!(reg.hold(uid).unwrap_err(), TagClaimError::InUse);
+        drop(claim);
+
+        // Released: chunk-stream sessions share the tag, and keep a
+        // re-upload off it while any is open.
+        let a = reg.hold(uid).unwrap();
+        let b = reg.hold(uid).unwrap();
+        assert_eq!(reg.claim_reupload(uid).unwrap_err(), TagClaimError::InUse);
+        drop(a);
+        assert_eq!(reg.claim_reupload(uid).unwrap_err(), TagClaimError::InUse);
+        drop(b);
+        let claim = reg.claim_reupload(uid).unwrap();
+
+        // Deleting a held tag doesn't trip the release.
+        assert!(reg.delete(uid));
+        drop(claim);
+        assert!(reg.get(uid).is_none());
+    }
 
     #[test]
     fn create_then_get_roundtrips() {
