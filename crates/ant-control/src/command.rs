@@ -445,8 +445,10 @@ pub enum ControlCommand {
     },
     /// A batch someone else just bought, whose chunks this node will push
     /// with their owner's stamps: a relay's allowlist gained it while the
-    /// relay runs (relay mode, issue #346; sent by
-    /// `ant_gateway::RelayPolicy::watch`). For bee's confirmation window,
+    /// relay runs, and the chain doesn't show it older than bee's window
+    /// (relay mode, issue #346; sent by `ant_gateway::RelayPolicy::watch`,
+    /// which skips a batch `ant_gateway::relay::listed_batch_age` reads
+    /// as settled). For bee's confirmation window,
     /// counted from now, its stamps' "not found on-chain" rejections are
     /// read as propagation lag, exactly as for a batch registered with
     /// `RegisterBatch::bought_at_block`, and a relayed push (`PushChunk`

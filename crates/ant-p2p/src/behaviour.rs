@@ -5588,13 +5588,30 @@ async fn push_with_patience(
                     Instant::now(),
                     hold_any_failure,
                 ) {
-                    debug!(
-                        target: "ant_p2p",
-                        addr = %hex::encode(addr),
-                        walk,
-                        err = %e,
-                        "batch not yet known to the storers (just bought); waiting a block to re-walk",
-                    );
+                    // Only a stamp rejection says the storers don't know
+                    // the batch; any other failure held here (a relayed
+                    // push's exhausted peers, shallow receipts, credit) is
+                    // only held because the batch is still in its window.
+                    if matches!(
+                        e,
+                        ant_retrieval::pushsync::PushSyncError::StampRejected { .. }
+                    ) {
+                        debug!(
+                            target: "ant_p2p",
+                            addr = %hex::encode(addr),
+                            walk,
+                            err = %e,
+                            "batch not yet known to the storers (just bought or newly listed); waiting a block to re-walk",
+                        );
+                    } else {
+                        debug!(
+                            target: "ant_p2p",
+                            addr = %hex::encode(addr),
+                            walk,
+                            err = %e,
+                            "relayed push failed inside the batch's propagation window; holding it and waiting a block to re-walk",
+                        );
+                    }
                     last_err = Some(e);
                     tokio::time::sleep(wait).await;
                     patience.restart(tokio::time::Instant::now());

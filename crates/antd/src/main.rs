@@ -962,7 +962,17 @@ async fn main() -> Result<()> {
                     if let Some(heal) = policy.heal().cloned() {
                         tokio::spawn(heal.run(heal_commands));
                     }
-                    tokio::spawn(policy.watch(RELAY_ALLOWLIST_RELOAD, handle.commands.clone()));
+                    let age_handle = handle.clone();
+                    tokio::spawn(policy.watch(
+                        RELAY_ALLOWLIST_RELOAD,
+                        handle.commands.clone(),
+                        move |batch_id| {
+                            let handle = age_handle.clone();
+                            async move {
+                                ant_gateway::relay::listed_batch_age_via(&handle, batch_id).await
+                            }
+                        },
+                    ));
                     tokio::try_join!(
                         Gateway::serve(handle.clone(), api_addr),
                         Gateway::serve_relay(handle, relay_addr),
