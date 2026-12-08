@@ -417,7 +417,9 @@ pub enum ControlCommand {
         /// creation block. The node then reports it `usable: false`
         /// and treats peers' "not found on-chain" rejections as
         /// propagation lag rather than a phantom batch, for bee's
-        /// confirmation window.
+        /// confirmation window. Its pushes wait out any failure in that
+        /// window (exhausted peers, shallow receipts too), not only a
+        /// rejection (issue #366).
         bought_at_block: Option<u64>,
         ack: oneshot::Sender<ControlAck>,
     },
@@ -437,15 +439,14 @@ pub enum ControlCommand {
     /// relay runs, and the chain doesn't show it older than bee's window
     /// (relay mode, issue #346; sent by `ant_gateway::RelayPolicy::watch`,
     /// which skips a batch `ant_gateway::relay::listed_batch_age` reads
-    /// as settled). For bee's confirmation window,
-    /// counted from now, its stamps' "not found on-chain" rejections are
-    /// read as propagation lag, exactly as for a batch registered with
-    /// `RegisterBatch::bought_at_block`, and a relayed push (`PushChunk`
-    /// or `PushSoc` with `direct`) waits out any failure the same way:
-    /// it waits for the storers to learn the batch instead of failing
-    /// (issue #359). The batch isn't registered for stamping. A batch the
-    /// node already knows as just bought keeps its first window. Acks
-    /// `Ok`.
+    /// as settled). For bee's confirmation window, counted from now, its
+    /// stamps' "not found on-chain" rejections are read as propagation
+    /// lag, exactly as for a batch registered with
+    /// `RegisterBatch::bought_at_block`, and a push of its chunks waits
+    /// out any failure the same way: it waits for the storers to learn
+    /// the batch instead of failing (issue #359). The batch isn't
+    /// registered for stamping. A batch the node already knows as just
+    /// bought keeps its first window. Acks `Ok`.
     NoteFreshBatch {
         batch_id: [u8; 32],
         ack: oneshot::Sender<ControlAck>,

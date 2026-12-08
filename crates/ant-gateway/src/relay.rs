@@ -27,6 +27,13 @@
 //! window is already known to the storers and gets no hold
 //! ([`listed_batch_age`]).
 //!
+//! The file is polled (`antd` every 10 s), so a batch listed just now
+//! can reach the relay up to one poll late. A chunk on a batch that
+//! isn't listed doesn't wait for the next poll: it re-reads the file
+//! first, at most once per [`MISS_RELOAD_EVERY`] across the relay
+//! ([`RelayPolicy::admit_reloading`], issue #366), so a client that
+//! connects a batch and uploads at once isn't refused for good.
+//!
 //! Every pre-signed stamp is checked the way bee's `Stamp.Valid` checks
 //! one, against the listed owner, depth and bucket depth: the signature
 //! recovers to the owner, the stamp's bucket is the chunk's, and the index
@@ -106,6 +113,24 @@ pub const REPLAY_MEMO_MAX: usize = 1_000_000;
 pub const FAILED_HOLD: Duration = Duration::from_secs(10);
 /// How often expired replay-memory entries are swept out.
 const MEMO_SWEEP_EVERY: Duration = Duration::from_secs(10);
+/// How often a chunk on a batch that isn't listed may re-read the
+/// allowlist ([`RelayPolicy::admit_reloading`]), across the relay, so a
+/// stream of unlisted chunks doesn't turn into a stream of file reads.
+pub const MISS_RELOAD_EVERY: Duration = Duration::from_secs(1);
+/// How long a chunk whose re-read listed its batch waits for the node to
+/// be told the batch is fresh ([`RelayPolicy::admit_reloading`]): the
+/// age read ([`LISTED_AGE_TIMEOUT`]) and the node's answer. Past it the
+/// chunk is admitted anyway and the note goes on in the background.
+pub const MISS_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tells the node a batch the allowlist gained may be fresh: reads its
+/// age, then sends [`ControlCommand::NoteFreshBatch`] unless the chain
+/// shows it settled. Installed by [`RelayPolicy::watch`].
+type Announce = Arc<
+    dyn Fn([u8; 32]) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Relay-wide defaults for batches whose entry doesn't set its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +165,8 @@ pub enum RelayError {
 /// sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayReject {
-    /// The stamp's batch isn't on the allowlist.
+    /// The stamp's batch isn't on the allowlist, re-read for it
+    /// ([`RelayPolicy::admit_reloading`]).
     NotListed,
     /// The stamp doesn't validate against the listed batch.
     BadStamp(&'static str),
@@ -307,7 +333,6 @@ impl Drop for RelayTicket {
 }
 
 /// The relay's policy and counters, shared by every relay connection.
-#[derive(Debug)]
 pub struct RelayPolicy {
     path: PathBuf,
     limits: RelayLimits,
@@ -315,10 +340,53 @@ pub struct RelayPolicy {
     state: Mutex<RelayState>,
     refused_unlisted: AtomicU64,
     reload_error: Mutex<Option<String>>,
+    /// Held across a whole [`RelayPolicy::reload_if_changed`] (stat,
+    /// read, install), so the watch and a chunk's re-read can't run one
+    /// concurrently: each read lands after the previous install, so an
+    /// older read never replaces a newer list and a batch is only once
+    /// "added".
+    reload: Mutex<()>,
+    /// Run once between a reload's read and its install, by a test that
+    /// parks a reload there.
+    #[cfg(test)]
+    after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Verify-and-heal of the relay's pushes (#347), when on.
     heal: OnceLock<Arc<RelayHeal>>,
     /// When the counters started (Unix seconds).
     started_at: u64,
+    /// Set by [`RelayPolicy::watch`].
+    announce: OnceLock<Announce>,
+    /// When a chunk on an unlisted batch last re-read the allowlist
+    /// ([`RelayPolicy::admit_reloading`]). Held across that reload, so
+    /// unlisted chunks arriving meanwhile wait for it and see its list.
+    miss_reload: tokio::sync::Mutex<Option<Instant>>,
+    /// The batches a chunk's re-read is announcing: the chunk's own,
+    /// set before the re-read, and every other batch it adds, set before
+    /// the new list is installed. Cleared once the node was told of them
+    /// all (or the re-read found nothing). A chunk on one of them that
+    /// sees it listed meanwhile still waits on `miss_reload`, so it isn't
+    /// pushed before the node holds the batch's pushes (#359).
+    miss_pending: Mutex<Vec<[u8; 32]>>,
+}
+
+/// Clears [`RelayPolicy::miss_pending`] when a re-read ends, however it
+/// ends (a dropped chunk included). Re-reads are serialized by
+/// `miss_reload`, so the whole set is this one's.
+struct MissPending<'a>(&'a Mutex<Vec<[u8; 32]>>);
+
+impl Drop for MissPending<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("relay lock").clear();
+    }
+}
+
+impl std::fmt::Debug for RelayPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayPolicy")
+            .field("path", &self.path)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RelayPolicy {
@@ -340,8 +408,14 @@ impl RelayPolicy {
             state: Mutex::new(RelayState::default()),
             refused_unlisted: AtomicU64::new(0),
             reload_error: Mutex::new(None),
+            reload: Mutex::new(()),
+            #[cfg(test)]
+            after_read: Mutex::new(None),
             heal: OnceLock::new(),
             started_at: unix_now(),
+            announce: OnceLock::new(),
+            miss_reload: tokio::sync::Mutex::new(None),
+            miss_pending: Mutex::new(Vec::new()),
         })
     }
 
@@ -360,13 +434,35 @@ impl RelayPolicy {
     /// otherwise the batches the new list has and the previous one
     /// didn't. On an error the previous list stays in force and the error
     /// is reported in [`RelayPolicy::status`].
+    ///
+    /// Calls are serialized (the watch's poll and a chunk's re-read on a
+    /// miss can otherwise overlap): the file is read and installed under
+    /// one lock, so the list in force is always from the latest read.
     pub fn reload_if_changed(&self) -> Result<Option<Vec<[u8; 32]>>, RelayError> {
+        self.reload_marking(|_| {})
+    }
+
+    /// [`RelayPolicy::reload_if_changed`], calling `before_install` with
+    /// the added batches after the read and before the new list is
+    /// installed, so nothing can see one listed before it ran.
+    fn reload_marking(
+        &self,
+        before_install: impl FnOnce(&[[u8; 32]]),
+    ) -> Result<Option<Vec<[u8; 32]>>, RelayError> {
+        let _reload = self.reload.lock().expect("relay reload lock");
         let current = self.allow.read().expect("relay allowlist lock").stamp;
         if file_stamp(&self.path).ok() == current && current.is_some() {
             return Ok(None);
         }
         match read_allowlist(&self.path) {
             Ok(list) => {
+                #[cfg(test)]
+                {
+                    let hook = self.after_read.lock().expect("relay lock").take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 let n = list.entries.len();
                 let mut allow = self.allow.write().expect("relay allowlist lock");
                 let mut added: Vec<[u8; 32]> = list
@@ -376,6 +472,7 @@ impl RelayPolicy {
                     .copied()
                     .collect();
                 added.sort_unstable();
+                before_install(&added);
                 *allow = Arc::new(list);
                 drop(allow);
                 *self.reload_error.lock().expect("relay lock") = None;
@@ -412,6 +509,11 @@ impl RelayPolicy {
     /// so a lagging RPC never strips the hold from a batch that needs
     /// it. Each added batch is checked and sent in a task of its own, so
     /// several added at once don't queue behind each other's reads.
+    ///
+    /// The same check-and-send runs for the batches that a chunk's own
+    /// re-read finds ([`RelayPolicy::admit_reloading`]); that chunk, and
+    /// any chunk on one of them meanwhile, waits for it, so its push is
+    /// held.
     pub async fn watch<A, F>(
         self: Arc<Self>,
         every: Duration,
@@ -422,6 +524,20 @@ impl RelayPolicy {
         F: std::future::Future<Output = ListedBatchAge> + Send + 'static,
     {
         let age = Arc::new(age);
+        let announce: Announce = Arc::new(move |batch_id| {
+            let (age, commands) = (age.clone(), commands.clone());
+            Box::pin(async move {
+                match age(batch_id).await {
+                    ListedBatchAge::Settled => {
+                        tracing::info!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: new batch is settled on chain; its pushes aren't held");
+                    }
+                    ListedBatchAge::Fresh | ListedBatchAge::Unknown => {
+                        note_fresh_batch(&commands, batch_id).await;
+                    }
+                }
+            })
+        });
+        let _ = self.announce.set(announce);
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -429,17 +545,7 @@ impl RelayPolicy {
             match self.reload_if_changed() {
                 Ok(added) => {
                     for batch_id in added.unwrap_or_default() {
-                        let (age, commands) = (age.clone(), commands.clone());
-                        tokio::spawn(async move {
-                            match age(batch_id).await {
-                                ListedBatchAge::Settled => {
-                                    tracing::info!(target: "ant_gateway", batch = %hex::encode(batch_id), "relay: new batch is settled on chain; its pushes aren't held");
-                                }
-                                ListedBatchAge::Fresh | ListedBatchAge::Unknown => {
-                                    note_fresh_batch(&commands, batch_id).await;
-                                }
-                            }
-                        });
+                        self.announce_in_background(batch_id);
                     }
                 }
                 Err(e) => {
@@ -449,9 +555,124 @@ impl RelayPolicy {
         }
     }
 
+    /// Check and send a batch the allowlist gained in a task of its own
+    /// ([`RelayPolicy::watch`]); nothing without a watch.
+    fn announce_in_background(&self, batch_id: [u8; 32]) {
+        if let Some(announce) = self.announce.get() {
+            tokio::spawn(announce(batch_id));
+        }
+    }
+
+    fn is_listed(&self, batch: &[u8; 32]) -> bool {
+        self.allow
+            .read()
+            .expect("relay allowlist lock")
+            .entries
+            .contains_key(batch)
+    }
+
+    /// [`RelayPolicy::admit`], but a chunk whose batch isn't listed
+    /// re-reads the allowlist first, in case the batch was listed since
+    /// the last poll (issue #366): without that, a client that connects a
+    /// batch and uploads before the next poll gets its first chunks
+    /// refused for good (`NotListed` is fatal to a client's upload).
+    ///
+    /// The re-read is [`RelayPolicy::reload_if_changed`] (a `stat` when
+    /// the file is unchanged), at most once per [`MISS_RELOAD_EVERY`]
+    /// across the relay; an unlisted chunk inside that is refused at
+    /// once, as is one when the file doesn't parse (the previous list
+    /// stays in force). Batches the re-read adds are told to the node as
+    /// the watch's are, all of them before this chunk is admitted, so
+    /// its push gets the fresh-batch hold (#359): a wait of at most
+    /// [`MISS_ANNOUNCE_TIMEOUT`] (the notes run concurrently), once per
+    /// re-read that adds batches. Unlisted chunks arriving during a
+    /// re-read wait for it (so at most that long, too), and so do chunks
+    /// on any batch the re-read adds even once it shows listed: the list
+    /// is installed before the node is told, and a chunk admitted in
+    /// between would be pushed unheld. (A batch the watch's own poll adds
+    /// is told in the background, unwaited.)
+    ///
+    /// Only a chunk refused after all counts as `refusedUnlisted`.
+    pub async fn admit_reloading(
+        self: &Arc<Self>,
+        address: &[u8; 32],
+        stamp: &[u8; STAMP_SIZE],
+        data: &[u8],
+    ) -> Result<Admission, RelayReject> {
+        let batch: [u8; 32] = stamp[..32].try_into().expect("stamp slice");
+        if !self.is_listed(&batch) || self.miss_pending_for(&batch) {
+            self.reload_on_miss(batch, Instant::now).await;
+        }
+        self.admit(address, stamp, data)
+    }
+
+    /// Whether a chunk's re-read is announcing `batch`: listed or not,
+    /// its node may not hold the batch yet.
+    fn miss_pending_for(&self, batch: &[u8; 32]) -> bool {
+        self.miss_pending
+            .lock()
+            .expect("relay lock")
+            .contains(batch)
+    }
+
+    /// The re-read of [`RelayPolicy::admit_reloading`], on the clock
+    /// `now`, read once the lock is held: a chunk that waited behind
+    /// another's re-read is judged by when it gets its turn.
+    async fn reload_on_miss(&self, batch: [u8; 32], now: impl Fn() -> Instant) {
+        let mut last = self.miss_reload.lock().await;
+        let now = now();
+        // Another chunk's re-read (or the watch) may have listed it
+        // while this one waited.
+        if self.is_listed(&batch)
+            || last.is_some_and(|t| now.saturating_duration_since(t) < MISS_RELOAD_EVERY)
+        {
+            return;
+        }
+        *last = Some(now);
+        // Set before the list is installed, so no chunk on `batch` (or,
+        // from `before_install`, on any other batch this re-read adds)
+        // sees it listed without also seeing this re-read under way.
+        self.miss_pending.lock().expect("relay lock").push(batch);
+        let _pending = MissPending(&self.miss_pending);
+        let reloaded = self.reload_marking(|added| {
+            self.miss_pending
+                .lock()
+                .expect("relay lock")
+                .extend_from_slice(added);
+        });
+        match reloaded {
+            Ok(Some(added)) if !added.is_empty() => {
+                if added.contains(&batch) {
+                    tracing::info!(target: "ant_gateway", batch = %hex::encode(batch), "relay: a chunk's batch was listed since the last reload; admitting it");
+                }
+                if let Some(announce) = self.announce.get() {
+                    // Concurrently, under one bound; a note still out at
+                    // the timeout carries on detached.
+                    let told: Vec<_> = added.iter().map(|id| tokio::spawn(announce(*id))).collect();
+                    let all = async {
+                        for t in told {
+                            let _ = t.await;
+                        }
+                    };
+                    if tokio::time::timeout(MISS_ANNOUNCE_TIMEOUT, all)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(target: "ant_gateway", batch = %hex::encode(batch), "relay: the node wasn't told of the new batches in time; admitting their chunks unheld");
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(target: "ant_gateway", error = %e, "relay allowlist not reloaded for an unlisted batch; keeping the previous list");
+            }
+        }
+    }
+
     /// Admit a pre-signed chunk, or say why not. Admitted chunks count
     /// towards the batch's rate and quota; a repeat of one already
-    /// admitted doesn't.
+    /// admitted doesn't. Doesn't re-read the allowlist for an unlisted
+    /// batch; [`RelayPolicy::admit_reloading`] does.
     pub fn admit(
         self: &Arc<Self>,
         address: &[u8; 32],
@@ -700,7 +921,8 @@ pub struct RelayStatus {
     pub started_at: u64,
     pub allowlist: AllowlistStatus,
     pub limits: LimitsStatus,
-    /// Chunks refused because their batch isn't listed.
+    /// Chunks refused because their batch isn't listed, even after the
+    /// re-read a miss gets ([`RelayPolicy::admit_reloading`]).
     pub refused_unlisted: u64,
     /// The verify-and-heal queue; `null` when heal is off.
     pub heal: Option<HealStatus>,
@@ -1231,6 +1453,62 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The watch's poll and a chunk's re-read on a miss can call
+    /// `reload_if_changed` at once (R2-M1 of #371). Serialized, a reload
+    /// that read an older file can't install it over a newer one read
+    /// by a later reload, and the batch the newer one adds is reported
+    /// (so announced to the node) once.
+    #[test]
+    fn a_slow_reload_never_installs_an_older_list_over_a_newer_one() {
+        let dir = tmpdir("reload-race");
+        let (a, b, c) = (Batch::new(1), Batch::new(2), Batch::new(3));
+        let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+
+        // v1 adds b; the first reload (the watch) reads it, then stalls.
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *policy.after_read.lock().unwrap() = Some(Box::new(move || {
+            parked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        }));
+        let watch = {
+            let policy = policy.clone();
+            std::thread::spawn(move || policy.reload_if_changed().unwrap())
+        };
+        parked_rx.recv().unwrap();
+
+        // v2 adds c; a chunk's re-read runs while the watch is stalled.
+        write(
+            &dir,
+            &format!(
+                r#"{{ "batches": [ {}, {}, {} ] }}"#,
+                a.entry(),
+                b.entry(),
+                c.entry()
+            ),
+        );
+        let miss = {
+            let policy = policy.clone();
+            std::thread::spawn(move || policy.reload_if_changed().unwrap())
+        };
+        // Long enough for an unserialized re-read to finish first.
+        std::thread::sleep(Duration::from_millis(100));
+        go_tx.send(()).unwrap();
+        let (watch, miss) = (watch.join().unwrap(), miss.join().unwrap());
+
+        assert!(policy.is_listed(&b.id));
+        assert!(policy.is_listed(&c.id), "the newer list stays in force");
+        let mut added: Vec<[u8; 32]> = watch.into_iter().chain(miss).flatten().collect();
+        added.sort_unstable();
+        assert_eq!(added, vec![b.id, c.id], "each batch added once");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A batch the allowlist gains while the relay runs is sent to the
     /// node as fresh, so its pushes wait for the storers to learn it
     /// (#359); the batches listed at start, a broken file and a batch the
@@ -1303,6 +1581,350 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(rx.try_recv().is_err(), "the settled batch isn't held");
         watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The node side of a watch: the next `NoteFreshBatch`, acked.
+    async fn next_note(rx: &mut mpsc::Receiver<ControlCommand>) -> Option<[u8; 32]> {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(ControlCommand::NoteFreshBatch { batch_id, ack })) => {
+                let _ = ack.send(ControlAck::Ok {
+                    message: String::new(),
+                });
+                Some(batch_id)
+            }
+            Ok(Some(_)) => panic!("unexpected command"),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    /// A policy for `entries` with a watch that won't poll again during
+    /// the test (issue #366: only a chunk's own miss re-reads the file),
+    /// its announcer installed.
+    async fn policy_without_polls(
+        dir: &Path,
+        entries: &str,
+        age: impl Fn([u8; 32]) -> ListedBatchAge + Send + Sync + 'static,
+    ) -> (
+        Arc<RelayPolicy>,
+        mpsc::Receiver<ControlCommand>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let path = write(dir, &format!(r#"{{ "batches": [ {entries} ] }}"#));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        let (tx, rx) = mpsc::channel(8);
+        let age = Arc::new(age);
+        let watch = tokio::spawn(
+            policy
+                .clone()
+                .watch(Duration::from_secs(3600), tx, move |id| {
+                    let age = age.clone();
+                    async move { age(id) }
+                }),
+        );
+        while policy.announce.get().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        (policy, rx, watch)
+    }
+
+    /// Issue #366: a chunk on a batch listed since the last poll isn't
+    /// refused. Its miss re-reads the file, the node is told the batch is
+    /// fresh *before* the chunk is admitted (so the push is held, #359),
+    /// and the refusal counter doesn't count it.
+    #[tokio::test]
+    async fn a_batch_listed_since_the_last_poll_is_admitted_after_a_reread() {
+        let dir = tmpdir("miss-reload");
+        let (a, mut b) = (Batch::new(1), Batch::new(2));
+        let (policy, mut rx, watch) =
+            policy_without_polls(&dir, &a.entry(), |_| ListedBatchAge::Fresh).await;
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        // Without the re-read the chunk is refused.
+        assert_eq!(
+            policy.admit(&address(1), &b.stamp(&address(1)), &[]).err(),
+            Some(RelayReject::NotListed)
+        );
+        assert_eq!(policy.status().refused_unlisted, 1);
+
+        let stamp = b.stamp(&address(2));
+        let admitting = {
+            let policy = policy.clone();
+            tokio::spawn(async move { policy.admit_reloading(&address(2), &stamp, &[]).await })
+        };
+        // The note comes first; the chunk waits for the node's answer.
+        let (batch_id, ack) = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(ControlCommand::NoteFreshBatch { batch_id, ack })) => (batch_id, ack),
+            other => panic!("expected a NoteFreshBatch, got {other:?}"),
+        };
+        assert_eq!(batch_id, b.id);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !admitting.is_finished(),
+            "admitted before the node was told"
+        );
+        let _ = ack.send(ControlAck::Ok {
+            message: String::new(),
+        });
+        assert!(matches!(admitting.await.unwrap(), Ok(Admission::Push(_))));
+        // Counted once, for the chunk refused before the re-read.
+        assert_eq!(policy.status().refused_unlisted, 1);
+
+        // The batch is told to the node once: the next chunk needs no
+        // re-read and sends nothing.
+        assert!(policy
+            .admit_reloading(&address(3), &b.stamp(&address(3)), &[])
+            .await
+            .is_ok());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err());
+        watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A sibling chunk on the batch a re-read just listed waits for the
+    /// node's answer too: the list is installed before the note, and a
+    /// chunk admitted in between would be pushed unheld (another of the
+    /// connection's Put workers, on the same new batch).
+    #[tokio::test]
+    async fn a_sibling_chunk_waits_for_the_note_of_a_batch_its_reread_listed() {
+        let dir = tmpdir("miss-sibling");
+        let (a, mut b) = (Batch::new(1), Batch::new(2));
+        let (policy, mut rx, watch) =
+            policy_without_polls(&dir, &a.entry(), |_| ListedBatchAge::Fresh).await;
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        let first = {
+            let (policy, stamp) = (policy.clone(), b.stamp(&address(1)));
+            tokio::spawn(async move { policy.admit_reloading(&address(1), &stamp, &[]).await })
+        };
+        let (batch_id, ack) = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(ControlCommand::NoteFreshBatch { batch_id, ack })) => (batch_id, ack),
+            other => panic!("expected a NoteFreshBatch, got {other:?}"),
+        };
+        assert_eq!(batch_id, b.id);
+        assert!(policy.is_listed(&b.id), "installed before the note");
+        let sibling = {
+            let (policy, stamp) = (policy.clone(), b.stamp(&address(2)));
+            tokio::spawn(async move { policy.admit_reloading(&address(2), &stamp, &[]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !sibling.is_finished(),
+            "a sibling was admitted before the node was told"
+        );
+        let _ = ack.send(ControlAck::Ok {
+            message: String::new(),
+        });
+        assert!(matches!(first.await.unwrap(), Ok(Admission::Push(_))));
+        assert!(matches!(sibling.await.unwrap(), Ok(Admission::Push(_))));
+        // Told once; the next chunk goes straight through.
+        assert!(policy
+            .admit_reloading(&address(3), &b.stamp(&address(3)), &[])
+            .await
+            .is_ok());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err());
+        watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A chunk on another batch that the same re-read lists waits for
+    /// that batch's note too (R5-M1): it sees its batch listed, but the
+    /// node hasn't been told yet, so admitting it would push it unheld.
+    #[tokio::test]
+    async fn a_chunk_on_another_batch_the_reread_listed_waits_for_its_note() {
+        let dir = tmpdir("miss-other");
+        let (a, mut b, mut c) = (Batch::new(1), Batch::new(2), Batch::new(3));
+        let (policy, mut rx, watch) =
+            policy_without_polls(&dir, &a.entry(), |_| ListedBatchAge::Fresh).await;
+        write(
+            &dir,
+            &format!(
+                r#"{{ "batches": [ {}, {}, {} ] }}"#,
+                a.entry(),
+                b.entry(),
+                c.entry()
+            ),
+        );
+        let first = {
+            let (policy, stamp) = (policy.clone(), b.stamp(&address(1)));
+            tokio::spawn(async move { policy.admit_reloading(&address(1), &stamp, &[]).await })
+        };
+        // Both notes go out, concurrently; hold both unacked.
+        let mut acks = Vec::new();
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ControlCommand::NoteFreshBatch { batch_id, ack })) => {
+                    acks.push((batch_id, ack));
+                }
+                other => panic!("expected a NoteFreshBatch, got {other:?}"),
+            }
+        }
+        let mut told: Vec<_> = acks.iter().map(|(id, _)| *id).collect();
+        told.sort_unstable();
+        let mut want = vec![b.id, c.id];
+        want.sort_unstable();
+        assert_eq!(told, want);
+        assert!(policy.is_listed(&c.id), "installed before the notes");
+        let other = {
+            let (policy, stamp) = (policy.clone(), c.stamp(&address(2)));
+            tokio::spawn(async move { policy.admit_reloading(&address(2), &stamp, &[]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !other.is_finished(),
+            "a chunk on the other new batch was admitted before the node was told"
+        );
+        assert!(!first.is_finished());
+        for (_, ack) in acks {
+            let _ = ack.send(ControlAck::Ok {
+                message: String::new(),
+            });
+        }
+        assert!(matches!(first.await.unwrap(), Ok(Admission::Push(_))));
+        assert!(matches!(other.await.unwrap(), Ok(Admission::Push(_))));
+        // Each told once; later chunks go straight through.
+        assert!(policy
+            .admit_reloading(&address(3), &c.stamp(&address(3)), &[])
+            .await
+            .is_ok());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err());
+        watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A node that doesn't answer the note doesn't hold the chunk (nor
+    /// the relay's other unlisted chunks) past [`MISS_ANNOUNCE_TIMEOUT`].
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_node_holds_a_reread_chunk_only_until_the_timeout() {
+        let dir = tmpdir("miss-silent");
+        let (a, mut b) = (Batch::new(1), Batch::new(2));
+        let (policy, mut rx, watch) =
+            policy_without_polls(&dir, &a.entry(), |_| ListedBatchAge::Fresh).await;
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        let started = tokio::time::Instant::now();
+        let stamp = b.stamp(&address(1));
+        let admitting = {
+            let policy = policy.clone();
+            tokio::spawn(async move { policy.admit_reloading(&address(1), &stamp, &[]).await })
+        };
+        // Taken, never answered.
+        let _unanswered = rx.recv().await;
+        assert!(matches!(admitting.await.unwrap(), Ok(Admission::Push(_))));
+        assert_eq!(started.elapsed(), MISS_ANNOUNCE_TIMEOUT);
+        watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A batch the chain shows settled is admitted on its re-read but
+    /// not held; another batch the same re-read adds is told to the node
+    /// before the chunk is admitted.
+    #[tokio::test]
+    async fn a_reread_settled_batch_is_admitted_unheld_and_other_added_batches_are_told() {
+        let dir = tmpdir("miss-settled");
+        let (a, mut old, fresh) = (Batch::new(1), Batch::new(2), Batch::new(3));
+        let old_id = old.id;
+        let (policy, mut rx, watch) = policy_without_polls(&dir, &a.entry(), move |id| {
+            if id == old_id {
+                ListedBatchAge::Settled
+            } else {
+                ListedBatchAge::Fresh
+            }
+        })
+        .await;
+        write(
+            &dir,
+            &format!(
+                r#"{{ "batches": [ {}, {}, {} ] }}"#,
+                a.entry(),
+                old.entry(),
+                fresh.entry()
+            ),
+        );
+        let admitting = {
+            let (policy, stamp) = (policy.clone(), old.stamp(&address(1)));
+            tokio::spawn(async move { policy.admit_reloading(&address(1), &stamp, &[]).await })
+        };
+        assert_eq!(next_note(&mut rx).await, Some(fresh.id));
+        assert!(admitting.await.unwrap().is_ok());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "the settled batch isn't held");
+        watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The re-read on a miss runs at most once per [`MISS_RELOAD_EVERY`]
+    /// across the relay, so a stream of unlisted chunks doesn't turn
+    /// into file reads; a broken file keeps the old list and the chunk is
+    /// refused (and counted).
+    #[tokio::test]
+    async fn rereads_on_a_miss_are_rate_limited_and_keep_the_list_on_errors() {
+        let dir = tmpdir("miss-limit");
+        let (mut a, mut b, mut c, junk) =
+            (Batch::new(1), Batch::new(2), Batch::new(3), Batch::new(9));
+        let path = write(&dir, &format!(r#"{{ "batches": [ {} ] }}"#, a.entry()));
+        let policy = Arc::new(RelayPolicy::load(&path, LIMITS).unwrap());
+        let t0 = Instant::now();
+
+        // A miss on an ID nobody lists re-reads and lists b.
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        policy.reload_on_miss(junk.id, || t0).await;
+        assert!(policy.is_listed(&b.id));
+
+        // c, listed just after: a miss inside the limit doesn't re-read.
+        write(
+            &dir,
+            &format!(
+                r#"{{ "batches": [ {}, {}, {} ] }}"#,
+                a.entry(),
+                b.entry(),
+                c.entry()
+            ),
+        );
+        policy
+            .reload_on_miss(c.id, || t0 + MISS_RELOAD_EVERY.mul_f64(0.999))
+            .await;
+        assert!(!policy.is_listed(&c.id));
+        policy.reload_on_miss(c.id, || t0 + MISS_RELOAD_EVERY).await;
+        assert!(policy.is_listed(&c.id));
+        assert!(policy
+            .admit_reloading(&address(1), &c.stamp(&address(1)), &[])
+            .await
+            .is_ok());
+
+        // A broken file: the miss is refused, the old list stays.
+        write(&dir, "{ not json");
+        let mut d = Batch::new(4);
+        policy
+            .reload_on_miss(d.id, || t0 + 2 * MISS_RELOAD_EVERY)
+            .await;
+        assert_eq!(
+            policy.admit(&address(2), &d.stamp(&address(2)), &[]).err(),
+            Some(RelayReject::NotListed)
+        );
+        let status = policy.status();
+        assert!(status.allowlist.reload_error.is_some());
+        assert_eq!(status.refused_unlisted, 1);
+        assert!(policy
+            .admit_reloading(&address(3), &a.stamp(&address(3)), &[])
+            .await
+            .is_ok());
+        assert!(policy
+            .admit_reloading(&address(4), &b.stamp(&address(4)), &[])
+            .await
+            .is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

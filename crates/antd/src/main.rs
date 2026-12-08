@@ -37,7 +37,9 @@ const AGENT: &str = concat!("antd/", env!("CARGO_PKG_VERSION"));
 /// agnostic and can be reused in other embedders.
 const BEE_API_VERSION: &str = "7.2.0";
 
-/// How often relay mode checks its allowlist file for changes.
+/// How often relay mode checks its allowlist file for changes. A chunk
+/// on a batch that isn't listed checks it too, before it is refused
+/// (`RelayPolicy::admit_reloading`, at most once a second).
 const RELAY_ALLOWLIST_RELOAD: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Parser, Debug, Clone)]
@@ -165,7 +167,9 @@ struct Opt {
     relay_addr: Option<SocketAddr>,
 
     /// The relay's allowlist: a JSON file listing the batches it accepts,
-    /// each with owner, depth and bucket depth. Re-read when it changes.
+    /// each with owner, depth and bucket depth. Re-read when it changes
+    /// (checked every 10 s, and before a chunk on an unlisted batch is
+    /// refused).
     #[arg(long, requires = "relay_addr")]
     relay_allowlist: Option<PathBuf>,
 
