@@ -3194,9 +3194,10 @@ pub unsafe extern "C" fn ant_storage_discover(
 /// is found; a background pass of that scan steps aside for it rather
 /// than making this call wait. Same return value, plus
 /// `"paid_scan_error":"..."` when only that second scan failed: the
-/// wallet's own plans are registered and listed anyway, and the gateway's
-/// next background pass continues the scan. Requires the `chain` build
-/// feature.
+/// wallet's own plans are registered and listed anyway, and the next
+/// [`ant_start_gateway`] continues the scan where it stopped (even if the
+/// gateway's own pass of it had completed), so a host need not retry this
+/// call. Requires the `chain` build feature.
 ///
 /// # Safety
 ///

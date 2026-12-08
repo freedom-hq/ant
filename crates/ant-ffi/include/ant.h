@@ -942,8 +942,9 @@ char *ant_storage_discover(const AntHandle *handle,
  * background pass of that scan steps aside for it rather than making
  * this call wait. Same return value, plus "paid_scan_error":"..." when
  * only that second scan failed: the account's own plans are registered
- * and listed anyway, and the gateway's next background pass continues
- * the scan. Requires `chain`.
+ * and listed anyway, and the next ant_start_gateway continues the scan
+ * where it stopped (even if the gateway's own pass of it had completed),
+ * so a host need not retry this call. Requires `chain`.
  */
 char *ant_storage_discover_full(const AntHandle *handle,
                                 const char *gnosis_rpc,
