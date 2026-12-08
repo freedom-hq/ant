@@ -2787,7 +2787,8 @@ async fn rediscover_into(
 /// in the background: [`ant_chain::discover::paid_batches`], retried with
 /// the shared backoff until a pass succeeds. Its scan is saved, so a
 /// retry, like a later start, reads only what's left. With `full_rescan`
-/// (`--rescan-chain-history`) the first pass reads the history again.
+/// (`--rescan-chain-history`) the first pass reads the history again, and
+/// every retry continues that rescan (still verified) from where it failed.
 fn spawn_paid_rediscovery(
     rt: Arc<UploadRuntime>,
     client: ant_chain::ChainClient,
@@ -2797,10 +2798,14 @@ fn spawn_paid_rediscovery(
 ) {
     tokio::spawn(async move {
         for attempt in 0u32.. {
-            // A full rescan that failed part-way saved its progress from the
-            // deploy block on: the retry continues it.
-            let full = full_rescan && attempt == 0;
-            match rediscover_paid_into(&rt, &client, &postage_contract, &data_dir, full).await {
+            // A full rescan that failed part-way kept its progress from the
+            // deploy block on (in memory, not over the saved scan): the
+            // retry is a full rescan too, which continues it through the
+            // verified route rather than reading the rest of the history
+            // from the unverified source the rescan is the way back from.
+            match rediscover_paid_into(&rt, &client, &postage_contract, &data_dir, full_rescan)
+                .await
+            {
                 Ok(()) => return,
                 Err(e) => {
                     let delay = ant_chain::discover::rediscovery_retry_delay(attempt);

@@ -1959,7 +1959,11 @@ fn batch_created_owner(data: &[u8]) -> Option<[u8; 20]> {
 /// and continued from where it stopped, minus the 1 024-block reorg tail,
 /// so only the first pass reads the history; it saves its progress every
 /// 15 s and when it fails, so a first pass cut short resumes. With
-/// `full_rescan` it reads the history again from the deploy block.
+/// `full_rescan` it reads the history again from the deploy block. A full
+/// rescan doesn't save its progress over a saved scan: one that fails
+/// part-way leaves the saved scan as it was, and keeps what it read in
+/// memory, so the next full rescan in this process continues it, still
+/// through `client` only. Retry a failed full rescan as a full rescan.
 ///
 /// A routine pass reads the logs from the client's unverified source when
 /// it has one ([`ChainClient::with_unverified_logs`]): that is what it is
@@ -2015,6 +2019,16 @@ pub async fn paid_batches(
         // it runs before this pass gets the lock again.
     }
 }
+
+/// Full paid-batch rescans that failed part-way in this process, by data
+/// dir, chain, contract and owner: what they had read, from the deploy
+/// block on and through the verified route only. The next full rescan of
+/// the same scan continues from it ([`paid_pass`]), as the transfer scan's
+/// does from [`PARTIAL_RESCANS`].
+#[allow(clippy::type_complexity)]
+static PARTIAL_PAID_RESCANS: std::sync::Mutex<
+    BTreeMap<(std::path::PathBuf, u64, [u8; 20], [u8; 20]), PaidScan>,
+> = std::sync::Mutex::new(BTreeMap::new());
 
 /// One pass at a time in this process ([`paid_batches`]).
 static PAID_SCANS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -2086,11 +2100,26 @@ async fn paid_pass(
     let now = unix_now();
     let head = plausible_head(client, now).await?;
     let bound = max_plausible_head(now);
+    let partial_key = (data_dir.to_path_buf(), chain_id, contract, *owner);
+    // A full rescan an earlier one cut short in this process: every block
+    // it read was read from the deploy block on through `client`, so it
+    // continues from there rather than from the deploy block. Otherwise a
+    // full rescan behind a rate limit could fail the same way every time.
     let saved = if full_rescan {
-        None
+        PARTIAL_PAID_RESCANS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&partial_key)
     } else {
         load_paid_scan(data_dir, chain_id, &contract, owner)
     };
+    // A full rescan doesn't save its progress over the saved scan: one
+    // failing part-way would swap it for a partial one, which the next
+    // routine pass would then read on from the unverified source — the
+    // very source the rescan is the way back from. It is saved once it
+    // completes; until then its progress is kept in memory.
+    let replacing = full_rescan && load_paid_scan(data_dir, chain_id, &contract, owner).is_some();
+    let save_progress = !replacing;
     // Checked against the head as the transfer scan is ([`fit_to_head`]).
     let saved = match saved {
         Some(s) if s.scanned_through > bound => {
@@ -2102,6 +2131,9 @@ async fn paid_pass(
             );
             None
         }
+        // A full rescan's own partial pass that no longer fits the head
+        // is dropped: the rescan starts over.
+        Some(s) if s.scanned_through > head && full_rescan => None,
         Some(s) if s.scanned_through > head => {
             return Err(RpcError::Rpc(format!(
                 "chain head {head} is below block {}, which an earlier scan already read; the RPC \
@@ -2138,7 +2170,7 @@ async fn paid_pass(
             }
         }
         scan.scanned_through = scan.scanned_through.max(end.min(settled));
-        if saved_at.elapsed() >= SCAN_SAVE_EVERY {
+        if save_progress && saved_at.elapsed() >= SCAN_SAVE_EVERY {
             persist_paid_scan(data_dir, scan);
             saved_at = std::time::Instant::now();
         }
@@ -2203,10 +2235,22 @@ async fn paid_pass(
         read = read => Some(read),
         () = stepped_aside => None,
     };
-    persist_paid_scan(data_dir, &scan);
+    if save_progress || matches!(read, Some(Ok(()))) {
+        persist_paid_scan(data_dir, &scan);
+    }
     match read {
         Some(Ok(())) => {}
-        Some(Err(e)) => return Err(e),
+        Some(Err(e)) => {
+            // Kept for the next full rescan to continue: it read through
+            // `client` only, so it is as good as a fresh one.
+            if full_rescan {
+                PARTIAL_PAID_RESCANS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(partial_key, scan);
+            }
+            return Err(e);
+        }
         None => {
             tracing::info!(
                 target: "ant_chain",
@@ -5599,6 +5643,72 @@ mod tests {
             verified.ranges.lock().unwrap().clone(),
             vec![(GNOSIS_POSTAGE_DEPLOY_BLOCK, HEAD)]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full rescan that fails part-way doesn't save its partial progress
+    /// over the saved scan, which a routine pass would then read on from
+    /// the unverified source; the next full rescan continues it, verified,
+    /// rather than reading from the deploy block again.
+    #[tokio::test]
+    async fn a_failed_full_paid_rescan_is_continued_verified() {
+        let dir = scratch_dir("paid-full-resume");
+        let verified = std::sync::Arc::new(PaidChain {
+            cap: Some(4_000_000),
+            ..PaidChain::default()
+        });
+        verified
+            .head
+            .store(HEAD, std::sync::atomic::Ordering::SeqCst);
+        verified.create(HEAD - 5_000, PAID_BATCH, NODE_EOA, 42);
+        // Lagging: it answers `[]` for the batch's block.
+        let lagging = std::sync::Arc::new(PaidChain::new(HEAD));
+        let client = paid_client(&verified).with_unverified_logs_client(Some(
+            ChainClient::new("http://127.0.0.1:1").with_transport(Some(lagging.clone())),
+        ));
+        let contract = parse_addr(crate::GNOSIS_POSTAGE_STAMP).unwrap();
+
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap();
+        assert!(found.is_empty(), "a routine pass trusts the source");
+        let before = load_paid_scan(&dir, GNOSIS, &contract, &NODE_EOA).unwrap();
+        assert_eq!(before.scanned_through, HEAD - RESCAN_TAIL);
+
+        // The rescan fails part-way: the saved scan stays as it was.
+        *verified.fail_after.lock().unwrap() = Some(2);
+        paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true)
+            .await
+            .unwrap_err();
+        let read = verified.ranges.lock().unwrap().clone();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].0, GNOSIS_POSTAGE_DEPLOY_BLOCK);
+        assert_eq!(
+            load_paid_scan(&dir, GNOSIS, &contract, &NODE_EOA).unwrap(),
+            before,
+            "a failed full rescan doesn't save over the saved scan"
+        );
+
+        // The retry is a full rescan too: it goes on from where the failed
+        // one stopped, through the verified route, and finds the batch.
+        *verified.fail_after.lock().unwrap() = None;
+        verified.ranges.lock().unwrap().clear();
+        lagging.ranges.lock().unwrap().clear();
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            vec![PAID_BATCH]
+        );
+        assert_eq!(
+            verified.ranges.lock().unwrap()[0].0,
+            read[1].1 + 1,
+            "continues the failed rescan"
+        );
+        assert!(lagging.ranges.lock().unwrap().is_empty());
+        let saved = load_paid_scan(&dir, GNOSIS, &contract, &NODE_EOA).unwrap();
+        assert_eq!(saved.candidates, BTreeSet::from([PAID_BATCH]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

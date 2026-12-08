@@ -149,7 +149,7 @@ pub(crate) struct ChainInit {
     /// Set when an `ant_storage_discover_full` paid-batch rescan failed
     /// part-way ([`Self::paid_rescan_failed`]): the next
     /// [`Self::rediscover_paid`] scans again even if `paid_rediscovered`
-    /// says done, continuing the saved scan.
+    /// says done, as a full rescan continuing the failed one.
     paid_redo: std::sync::atomic::AtomicBool,
     /// The background retry of a failed rediscovery
     /// ([`Self::retry_rediscovery`]): at most one per handle, however
@@ -613,9 +613,11 @@ impl ChainInit {
     /// [`ant_chain::discover::paid_batches`], once per handle. Its scan is
     /// saved, so only the first pass reads the `PostageStamp` history. A
     /// failed pass logs, and the next `ant_start_gateway` with an RPC runs
-    /// it again, continuing the saved scan; so does a failed
-    /// `ant_storage_discover_full` rescan ([`Self::paid_rescan_failed`]),
-    /// even after a pass completed. Returns whether it is complete for
+    /// it again, continuing the saved scan. After a failed
+    /// `ant_storage_discover_full` rescan ([`Self::paid_rescan_failed`]) it
+    /// runs again even after a pass completed, as a full rescan that
+    /// continues the failed one through the client (its progress is kept
+    /// in memory, not saved over the scan). Returns whether it is complete for
     /// this handle.
     async fn rediscover_paid(
         &self,
@@ -624,26 +626,33 @@ impl ChainInit {
         data_dir: &std::path::Path,
     ) -> bool {
         let mut done = self.paid_rediscovered.lock().await;
-        if *done
-            && !self
-                .paid_redo
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+        let redo = self
+            .paid_redo
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if *done && !redo {
             return true;
         }
         // A redo whose pass fails stays owed to the next start.
         *done = false;
+        // A redo continues the failed full rescan as a full rescan: it kept
+        // what it read in memory, all of it verified, and reads the rest
+        // through the client too, not from the unverified source a full
+        // rescan is the way back from.
         let found = match ant_chain::discover::paid_batches(
             chain,
             ant_chain::GNOSIS_POSTAGE_STAMP,
             &self.upload.batch_owner,
             data_dir,
-            false,
+            redo,
         )
         .await
         {
             Ok(found) => found,
             Err(e) => {
+                if redo {
+                    self.paid_redo
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 tracing::warn!(
                     target: "ant-ffi",
                     "scan for batches another address paid for failed: {e}; the next gateway \
@@ -658,8 +667,9 @@ impl ChainInit {
 
     /// `ant_storage_discover_full`'s paid-batch rescan failed part-way:
     /// mark step 4 owed again, so the next `ant_start_gateway`'s chain
-    /// init runs [`Self::rediscover_paid`] again and continues the saved
-    /// scan, instead of leaving it to the next app launch. A pass in
+    /// init runs [`Self::rediscover_paid`] again as a full rescan that
+    /// continues the failed one, instead of leaving it to the next app
+    /// launch. A pass in
     /// flight holds `paid_rediscovered`'s lock, so this sets `paid_redo`
     /// instead of waiting for it: the discover call never waits, and even
     /// a pass that had already finished its scan before the rescan rewound
@@ -1622,10 +1632,10 @@ pub(crate) fn storage_discover(
 /// don't switch settlement on: a provider's batch uploads through its
 /// relay. A failed scan doesn't fail the call, since the wallet's own
 /// batches are already registered by then (and settlement maybe switched
-/// on): it is returned, for `paid_scan_error`; its progress is saved and
-/// the caller marks the handle's step 4 owed again
-/// ([`ChainInit::paid_rescan_failed`]), so the next `ant_start_gateway`
-/// continues the scan. A failed registration fails
+/// on): it is returned, for `paid_scan_error`; its progress is kept in
+/// memory (not saved over the saved scan) and the caller marks the
+/// handle's step 4 owed again ([`ChainInit::paid_rescan_failed`]), so the
+/// next `ant_start_gateway` continues the rescan, verified. A failed registration fails
 /// the call, as for the wallet's own batches.
 #[cfg(feature = "chain")]
 async fn register_paid_for_discover(
