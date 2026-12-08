@@ -103,10 +103,20 @@ struct StampEntry {
     /// which decides when the batch is full but overstates a small upload
     /// up to `2^bucketDepth` times.
     ///
-    /// Each chunk counts once: stamping a chunk again (a re-upload, a heal,
-    /// a retry) reuses its slot. It counts this node's issuer only, so not
-    /// stamps another node signed with the same key. A mutable batch's full
-    /// bucket starts over at zero, so past that it undercounts.
+    /// It is the issuer's slot count (`issued_chunks`), not a count of
+    /// distinct chunks. A chunk stamped again (a re-upload, a heal, a
+    /// retry) reuses its slot only while the issuer's `.stamps` records
+    /// hold that chunk; one stamped before the records existed, or whose
+    /// record was lost since (a corrupt record, a removed sidecar), takes
+    /// a new slot and counts again.
+    ///
+    /// It counts what this issuer's counters hold, so not stamps issued
+    /// into a data dir since lost. When antd adopted the batch with
+    /// counters carried over from a bee stamperstore, those counters are
+    /// in it from the start: stamps the bee node signed with the same key
+    /// count before this node uploads anything. Stamps another node signs
+    /// after that are not counted. A mutable batch's full bucket starts
+    /// over at zero, so past that it undercounts.
     #[serde(rename = "stampedChunks")]
     stamped_chunks: u64,
 }
