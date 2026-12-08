@@ -59,9 +59,14 @@ jobs:
         with:
           shared-key: release-ios
 
-      - name: Select newest Xcode
+      - name: Select newest release Xcode
         run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)/Contents/Developer"
+          # Not `ls | sort -V | tail -1`: that picks a beta/RC Xcode over
+          # the newest release, and App Store Connect refuses uploads
+          # built with one. The script skips them (and fails if no
+          # release Xcode is installed).
+          xcode="$(python3 .github/scripts/select-xcode.py)"
+          sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
           xcodebuild -showsdks
           # App Store Connect refuses builds made with an iOS SDK older
