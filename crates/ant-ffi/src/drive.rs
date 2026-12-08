@@ -672,11 +672,23 @@ impl ChainInit {
     /// launch. A pass in
     /// flight holds `paid_rediscovered`'s lock, so this sets `paid_redo`
     /// instead of waiting for it: the discover call never waits, and even
-    /// a pass that had already finished its scan before the rescan rewound
-    /// it doesn't leave the handle marked done.
+    /// a pass that had already finished before the rescan failed doesn't
+    /// leave the handle marked done, so the failed rescan is retried. (A
+    /// failed full rescan leaves the saved scan as it was and keeps what
+    /// it read in memory for that retry to continue.)
     pub(crate) fn paid_rescan_failed(&self) {
         self.paid_redo
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// `ant_storage_discover_full`'s paid-batch rescan completed: a redo
+    /// an earlier failed one left owed ([`Self::paid_rescan_failed`]) is
+    /// no longer needed, since the saved scan is complete now and the
+    /// rescan registered what it found. A routine pass still runs once
+    /// per handle as before.
+    pub(crate) fn paid_rescan_done(&self) {
+        self.paid_redo
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Register the batches in `found` this handle doesn't hold yet.
@@ -1616,6 +1628,8 @@ pub(crate) fn storage_discover(
             .await?;
             if error.is_some() {
                 h.chain_init.paid_rescan_failed();
+            } else {
+                h.chain_init.paid_rescan_done();
             }
             error
         } else {
@@ -5910,6 +5924,17 @@ mod chain_tests {
         assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
         let rescanned = script.logs.load(std::sync::atomic::Ordering::SeqCst);
         assert!(rescanned > logs);
+        assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
+        assert_eq!(
+            script.logs.load(std::sync::atomic::Ordering::SeqCst),
+            rescanned
+        );
+
+        // R4-M1: a later `ant_storage_discover_full` rescan that completes
+        // clears the redo a failed one left owed: the next start doesn't
+        // read the history again.
+        init.paid_rescan_failed();
+        init.paid_rescan_done();
         assert!(init.rediscover_paid(&chain, &cmd_tx, &dir).await);
         assert_eq!(
             script.logs.load(std::sync::atomic::Ordering::SeqCst),

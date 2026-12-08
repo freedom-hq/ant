@@ -1963,7 +1963,10 @@ fn batch_created_owner(data: &[u8]) -> Option<[u8; 20]> {
 /// rescan doesn't save its progress over a saved scan: one that fails
 /// part-way leaves the saved scan as it was, and keeps what it read in
 /// memory, so the next full rescan in this process continues it, still
-/// through `client` only. Retry a failed full rescan as a full rescan.
+/// through `client` only. One whose read completed but whose candidate
+/// check failed keeps the completed scan the same way, so its retry reads
+/// only the reorg tail and the blocks since. Retry a failed full rescan as
+/// a full rescan.
 ///
 /// A routine pass reads the logs from the client's unverified source when
 /// it has one ([`ChainClient::with_unverified_logs`]): that is what it is
@@ -2020,9 +2023,10 @@ pub async fn paid_batches(
     }
 }
 
-/// Full paid-batch rescans that failed part-way in this process, by data
-/// dir, chain, contract and owner: what they had read, from the deploy
-/// block on and through the verified route only. The next full rescan of
+/// Full paid-batch rescans that failed part-way in this process (in the
+/// log read or in the candidate check after it), by data dir, chain,
+/// contract and owner: what they had read, from the deploy block on and
+/// through the verified route only. The next full rescan of
 /// the same scan continues from it ([`paid_pass`]), as the transfer scan's
 /// does from [`PARTIAL_RESCANS`].
 #[allow(clippy::type_complexity)]
@@ -2265,6 +2269,59 @@ async fn paid_pass(
     // chain says whether it still is and whether it is still funded.
     let mut found = Vec::new();
     let mut dead = Vec::new();
+    let checked = check_paid_candidates(
+        client,
+        postage_contract,
+        owner,
+        &scan,
+        &mut found,
+        &mut dead,
+    )
+    .await;
+    if let Err(e) = checked {
+        // The log read completed (and is saved above), so a full rescan
+        // retried after a failed check needs only the reorg tail and the
+        // blocks since: keep the completed scan for it to continue, as
+        // for a read cut short, instead of reading the history again.
+        if full_rescan {
+            PARTIAL_PAID_RESCANS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(partial_key, scan);
+        }
+        return Err(e);
+    }
+    if !dead.is_empty() {
+        for id in &dead {
+            scan.candidates.remove(id);
+        }
+        persist_paid_scan(data_dir, &scan);
+    }
+    tracing::info!(
+        target: "ant_chain",
+        chain_id,
+        from_block = from,
+        scanned_through = scan.scanned_through,
+        logs = logs_read,
+        funded = found.len(),
+        dropped = dead.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "paid-batch scan up to date",
+    );
+    Ok(Some(found))
+}
+
+/// [`paid_pass`]'s check of every candidate in `scan` through `client`:
+/// the funded ones `owner` still owns go to `found`, the expired or not
+/// owned ones to `dead`. A failed read fails the check.
+async fn check_paid_candidates(
+    client: &ChainClient,
+    postage_contract: &str,
+    owner: &[u8; 20],
+    scan: &PaidScan,
+    found: &mut Vec<DiscoveredBatch>,
+    dead: &mut Vec<[u8; 32]>,
+) -> Result<(), RpcError> {
     for id in &scan.candidates {
         let meta = crate::fetch_postage_batch_meta(client, postage_contract, id).await?;
         // Zero: expired and evicted (or never mined, for a log from the
@@ -2290,24 +2347,7 @@ async fn paid_pass(
             remaining_balance: remaining,
         });
     }
-    if !dead.is_empty() {
-        for id in &dead {
-            scan.candidates.remove(id);
-        }
-        persist_paid_scan(data_dir, &scan);
-    }
-    tracing::info!(
-        target: "ant_chain",
-        chain_id,
-        from_block = from,
-        scanned_through = scan.scanned_through,
-        logs = logs_read,
-        funded = found.len(),
-        dropped = dead.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "paid-batch scan up to date",
-    );
-    Ok(Some(found))
+    Ok(())
 }
 
 /// The SWAP chequebook `scan`'s wallet deployed. Every funded chequebook
@@ -5268,6 +5308,8 @@ mod tests {
         fail_after: Mutex<Option<usize>>,
         /// Answer `eth_getLogs` with an error, always.
         no_logs: bool,
+        /// Answer `eth_call` with an error while set.
+        fail_calls: std::sync::atomic::AtomicBool,
         /// Hold the next `eth_getLogs` until this is released, signalling
         /// `getting_logs` once it is held.
         hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -5378,6 +5420,9 @@ mod tests {
                     json!(logs)
                 }
                 "eth_call" => {
+                    if self.fail_calls.load(std::sync::atomic::Ordering::SeqCst) {
+                        return refuse("rate limited");
+                    }
                     let data = req["params"][0]["data"].as_str().unwrap();
                     let mut id = [0u8; 32];
                     hex::decode_to_slice(&data[10..74], &mut id).unwrap();
@@ -5535,6 +5580,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.len(), 1);
+        assert_eq!(
+            chain.ranges.lock().unwrap()[0].0,
+            GNOSIS_POSTAGE_DEPLOY_BLOCK
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R4-F1: a full rescan whose log read completed but whose candidate
+    /// check failed keeps the completed scan, so the retry (a full rescan
+    /// too, in antd and ant-ffi) reads only the reorg tail, not the whole
+    /// history again.
+    #[tokio::test]
+    async fn a_full_paid_rescan_whose_check_failed_retries_from_the_tail() {
+        let dir = scratch_dir("paid-full-check-failed");
+        let chain = std::sync::Arc::new(PaidChain::new(HEAD));
+        chain.create(GNOSIS_POSTAGE_DEPLOY_BLOCK + 10, PAID_BATCH, NODE_EOA, 42);
+        let client = paid_client(&chain);
+        paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, false)
+            .await
+            .unwrap();
+
+        chain.ranges.lock().unwrap().clear();
+        chain
+            .fail_calls
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("rate limited"), "{err}");
+        assert_eq!(
+            chain.ranges.lock().unwrap().clone(),
+            vec![(GNOSIS_POSTAGE_DEPLOY_BLOCK, HEAD)],
+            "the full rescan read the whole history"
+        );
+
+        chain.ranges.lock().unwrap().clear();
+        chain
+            .fail_calls
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let found = paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            vec![PAID_BATCH]
+        );
+        assert_eq!(
+            chain.ranges.lock().unwrap().clone(),
+            vec![(HEAD - RESCAN_TAIL + 1, HEAD)],
+            "the retry reads only the reorg tail"
+        );
+
+        // Consumed: a later full rescan reads the history again.
+        chain.ranges.lock().unwrap().clear();
+        paid_batches(&client, crate::GNOSIS_POSTAGE_STAMP, &NODE_EOA, &dir, true)
+            .await
+            .unwrap();
         assert_eq!(
             chain.ranges.lock().unwrap()[0].0,
             GNOSIS_POSTAGE_DEPLOY_BLOCK
