@@ -1242,6 +1242,7 @@ mod tests {
     use axum::http::HeaderValue;
     use futures::stream::{SplitSink, SplitStream};
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex as StdMutex;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -2591,9 +2592,13 @@ mod tests {
     /// [`SECRET`]) and `BATCH_B` (someone else's) on the allowlist. Also
     /// the private router, for `/v0/relay`.
     async fn serve_relay() -> (String, Arc<Node>, axum::Router, axum::Router) {
-        let (mut handle, node) = fake_node(HashMap::new());
-        let sk = k256::ecdsa::SigningKey::from_bytes(&SECRET.into()).unwrap();
-        let owner = ant_crypto::ethereum_address_from_public_key(sk.verifying_key());
+        let dir = relay_dir();
+        let served = serve_relay_in(&dir).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        served
+    }
+
+    fn relay_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ant-relay-stream-{}-{}",
             std::process::id(),
@@ -2603,20 +2608,33 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An allowlist entry for `batch`, owned by [`SECRET`] or `owner`.
+    fn relay_entry(batch: [u8; 32], owner: Option<[u8; 20]>) -> String {
+        let owner = owner.unwrap_or_else(|| {
+            let sk = k256::ecdsa::SigningKey::from_bytes(&SECRET.into()).unwrap();
+            ant_crypto::ethereum_address_from_public_key(sk.verifying_key())
+        });
+        format!(
+            r#"{{ "batchId": "{}", "owner": "{}", "depth": 20, "bucketDepth": 16 }}"#,
+            hex::encode(batch),
+            hex::encode(owner)
+        )
+    }
+
+    /// [`serve_relay`], with its allowlist at `dir/allowlist.json`, left
+    /// in place. No watch polls it.
+    async fn serve_relay_in(dir: &Path) -> (String, Arc<Node>, axum::Router, axum::Router) {
+        let (mut handle, node) = fake_node(HashMap::new());
         let path = dir.join("allowlist.json");
-        let entry = |batch: [u8; 32], owner: [u8; 20]| {
-            format!(
-                r#"{{ "batchId": "{}", "owner": "{}", "depth": 20, "bucketDepth": 16 }}"#,
-                hex::encode(batch),
-                hex::encode(owner)
-            )
-        };
         std::fs::write(
             &path,
             format!(
                 r#"{{ "batches": [ {}, {} ] }}"#,
-                entry(BATCH_A, owner),
-                entry(BATCH_B, [0x42; 20])
+                relay_entry(BATCH_A, None),
+                relay_entry(BATCH_B, Some([0x42; 20]))
             ),
         )
         .unwrap();
@@ -2625,7 +2643,6 @@ mod tests {
             max_chunks_per_day: None,
         };
         let policy = crate::relay::RelayPolicy::load(&path, limits).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
         let heal_dir = dir.with_extension("heal");
         let heal = crate::relay_heal::RelayHeal::open(
             &heal_dir,
@@ -2689,6 +2706,45 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// Issue #366: a chunk on a batch the operator listed since the
+    /// relay last read its allowlist is pushed, not refused: its miss
+    /// re-reads the file first. (No watch polls the file here.)
+    #[tokio::test]
+    async fn the_relay_takes_a_batch_listed_since_its_last_reload() {
+        let dir = relay_dir();
+        let (base, node, private, _relay) = serve_relay_in(&dir).await;
+        std::fs::write(
+            dir.join("allowlist.json"),
+            format!(
+                r#"{{ "batches": [ {}, {}, {} ] }}"#,
+                relay_entry(BATCH_A, None),
+                relay_entry(BATCH_B, Some([0x42; 20])),
+                relay_entry(BATCH_UNKNOWN, None)
+            ),
+        )
+        .unwrap();
+        let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
+        let (addr, wire) = cac(b"listed just now");
+        send(
+            &mut ws,
+            &put(&addr, &wire, &owner_stamp(BATCH_UNKNOWN, &addr), &[]),
+        )
+        .await;
+        let p = put_reply(&mut ws).await;
+        assert_eq!((p.status, p.error.as_str()), (Status::Ok as i32, ""));
+        assert_eq!(
+            node.seen(),
+            vec![Seen::PushChunk {
+                batch_id: BATCH_UNKNOWN,
+                stamp: Some(owner_stamp(BATCH_UNKNOWN, &addr)),
+            }]
+        );
+        let (_, usage) = get_json(&private, "/v0/relay").await;
+        assert_eq!(usage["allowlist"]["batches"], 3);
+        assert_eq!(usage["refusedUnlisted"], 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

@@ -117,6 +117,11 @@ const MEMO_SWEEP_EVERY: Duration = Duration::from_secs(10);
 /// allowlist ([`RelayPolicy::admit_reloading`]), across the relay, so a
 /// stream of unlisted chunks doesn't turn into a stream of file reads.
 pub const MISS_RELOAD_EVERY: Duration = Duration::from_secs(1);
+/// How long a chunk whose re-read listed its batch waits for the node to
+/// be told the batch is fresh ([`RelayPolicy::admit_reloading`]): the
+/// age read ([`LISTED_AGE_TIMEOUT`]) and the node's answer. Past it the
+/// chunk is admitted anyway and the note goes on in the background.
+pub const MISS_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tells the node a batch the allowlist gained may be fresh: reads its
 /// age, then sends [`ControlCommand::NoteFreshBatch`] unless the chain
@@ -522,9 +527,10 @@ impl RelayPolicy {
     /// once, as is one when the file doesn't parse (the previous list
     /// stays in force). Batches the re-read adds are told to the node as
     /// the watch's are; this chunk's own batch before the chunk is
-    /// admitted, so its push gets the fresh-batch hold (#359) — up to
-    /// [`LISTED_AGE_TIMEOUT`] for the age read, once per new batch.
-    /// Unlisted chunks arriving during a re-read wait for it.
+    /// admitted, so its push gets the fresh-batch hold (#359): a wait of
+    /// at most [`MISS_ANNOUNCE_TIMEOUT`], once per new batch. Unlisted
+    /// chunks arriving during a re-read wait for it (so at most that
+    /// long, too).
     ///
     /// Only a chunk refused after all counts as `refusedUnlisted`.
     pub async fn admit_reloading(
@@ -535,14 +541,17 @@ impl RelayPolicy {
     ) -> Result<Admission, RelayReject> {
         let batch: [u8; 32] = stamp[..32].try_into().expect("stamp slice");
         if !self.is_listed(&batch) {
-            self.reload_on_miss(batch, Instant::now()).await;
+            self.reload_on_miss(batch, Instant::now).await;
         }
         self.admit(address, stamp, data)
     }
 
-    /// The re-read of [`RelayPolicy::admit_reloading`], at `now`.
-    async fn reload_on_miss(&self, batch: [u8; 32], now: Instant) {
+    /// The re-read of [`RelayPolicy::admit_reloading`], on the clock
+    /// `now`, read once the lock is held: a chunk that waited behind
+    /// another's re-read is judged by when it gets its turn.
+    async fn reload_on_miss(&self, batch: [u8; 32], now: impl Fn() -> Instant) {
         let mut last = self.miss_reload.lock().await;
+        let now = now();
         // Another chunk's re-read (or the watch) may have listed it
         // while this one waited.
         if self.is_listed(&batch)
@@ -564,7 +573,13 @@ impl RelayPolicy {
                 if own {
                     tracing::info!(target: "ant_gateway", batch = %hex::encode(batch), "relay: a chunk's batch was listed since the last reload; admitting it");
                     if let Some(announce) = self.announce.get() {
-                        announce(batch).await;
+                        let told = tokio::spawn(announce(batch));
+                        if tokio::time::timeout(MISS_ANNOUNCE_TIMEOUT, told)
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(target: "ant_gateway", batch = %hex::encode(batch), "relay: the node wasn't told of the new batch in time; admitting its chunk unheld");
+                        }
                     }
                 }
             }
@@ -1534,6 +1549,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A node that doesn't answer the note doesn't hold the chunk (nor
+    /// the relay's other unlisted chunks) past [`MISS_ANNOUNCE_TIMEOUT`].
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_node_holds_a_reread_chunk_only_until_the_timeout() {
+        let dir = tmpdir("miss-silent");
+        let (a, mut b) = (Batch::new(1), Batch::new(2));
+        let (policy, mut rx, watch) =
+            policy_without_polls(&dir, &a.entry(), |_| ListedBatchAge::Fresh).await;
+        write(
+            &dir,
+            &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
+        );
+        let started = tokio::time::Instant::now();
+        let stamp = b.stamp(&address(1));
+        let admitting = {
+            let policy = policy.clone();
+            tokio::spawn(async move { policy.admit_reloading(&address(1), &stamp, &[]).await })
+        };
+        // Taken, never answered.
+        let _unanswered = rx.recv().await;
+        assert!(matches!(admitting.await.unwrap(), Ok(Admission::Push(_))));
+        assert_eq!(started.elapsed(), MISS_ANNOUNCE_TIMEOUT);
+        watch.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A batch the chain shows settled is admitted on its re-read but
     /// not held; another batch the same re-read adds is told to the node
     /// in the background, as the watch would.
@@ -1588,7 +1629,7 @@ mod tests {
             &dir,
             &format!(r#"{{ "batches": [ {}, {} ] }}"#, a.entry(), b.entry()),
         );
-        policy.reload_on_miss(junk.id, t0).await;
+        policy.reload_on_miss(junk.id, || t0).await;
         assert!(policy.is_listed(&b.id));
 
         // c, listed just after: a miss inside the limit doesn't re-read.
@@ -1602,10 +1643,10 @@ mod tests {
             ),
         );
         policy
-            .reload_on_miss(c.id, t0 + MISS_RELOAD_EVERY.mul_f64(0.999))
+            .reload_on_miss(c.id, || t0 + MISS_RELOAD_EVERY.mul_f64(0.999))
             .await;
         assert!(!policy.is_listed(&c.id));
-        policy.reload_on_miss(c.id, t0 + MISS_RELOAD_EVERY).await;
+        policy.reload_on_miss(c.id, || t0 + MISS_RELOAD_EVERY).await;
         assert!(policy.is_listed(&c.id));
         assert!(policy
             .admit_reloading(&address(1), &c.stamp(&address(1)), &[])
@@ -1616,7 +1657,7 @@ mod tests {
         write(&dir, "{ not json");
         let mut d = Batch::new(4);
         policy
-            .reload_on_miss(d.id, t0 + 2 * MISS_RELOAD_EVERY)
+            .reload_on_miss(d.id, || t0 + 2 * MISS_RELOAD_EVERY)
             .await;
         assert_eq!(
             policy.admit(&address(2), &d.stamp(&address(2)), &[]).err(),

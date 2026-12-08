@@ -5452,7 +5452,6 @@ fn read_retry_wait() -> Duration {
 /// from the last propagation wait (so a transient exhaustion right after
 /// the storers accept the batch gets its re-walks too) — see
 /// [`Patience`].
-#[allow(clippy::too_many_arguments)]
 async fn push_with_patience(
     fetcher: &ant_retrieval::RoutingFetcher,
     mut peers_rx: watch::Receiver<Vec<(PeerId, [u8; 32])>>,
@@ -5587,8 +5586,9 @@ async fn push_with_patience(
 /// push's start, and restarts after each wait for a just-bought batch
 /// to reach the storers: those waits are bounded by the batch's own
 /// window ([`propagation_wait`]), and must not stretch the budget for
-/// other failures (a transient "exhausted peers" is given up on after
-/// `budget`, not after the batch's whole propagation window).
+/// failures past it (a transient "exhausted peers" once the window is
+/// over is given up on after `budget` from the last wait, not held
+/// longer).
 #[derive(Debug, Clone, Copy)]
 struct Patience {
     budget: Duration,
@@ -15398,13 +15398,13 @@ mod tests {
         // The stamp's batch (all zeroes) was bought: its window (on the
         // real clock, as registration is) has `LEFT` to run.
         const LEFT: Duration = Duration::from_millis(400);
+        let started = Instant::now();
         note_bought_batch(&mut state, [0u8; 32], Some(48_500_000));
         let bought = state.bought_batches.get_mut(&[0u8; 32]).unwrap();
-        bought.registered = Instant::now() + LEFT;
+        bought.registered = started + LEFT;
         bought.registered -= BATCH_PROPAGATION + PROPAGATION_REJECTION_GRACE;
         let behaviour = libp2p_stream::Behaviour::default();
         let (ack, rx) = oneshot::channel();
-        let started = Instant::now();
         push_with_stamp(
             &state,
             &behaviour.new_control(),
