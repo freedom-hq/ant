@@ -396,6 +396,13 @@ struct PropagationInfo: Codable, Equatable {
     /// uploader's route, not from their own closest peers. Optional for
     /// backward compatibility with older daemon payloads.
     let shallowLeaves: UInt32?
+    /// Sampled leaves nobody was asked about: every one of their closest
+    /// peers was skipped by our own admission control (we owe them too
+    /// much right now), so the check is inconclusive, not a miss. They
+    /// withhold `retrievable` but "Push again" has nothing to re-push for
+    /// them; the remedy is to check again once our accounting recovers.
+    /// Optional so older daemon payloads and persisted verdicts decode.
+    let uncheckedLeaves: UInt32?
     /// Minimum distinct-route count across sampled leaves — a
     /// replication floor.
     let sources: UInt32
@@ -414,6 +421,7 @@ struct PropagationInfo: Codable, Equatable {
         case retrievableChunks = "retrievable_chunks"
         case sampledLeaves = "sampled_leaves"
         case shallowLeaves = "shallow_leaves"
+        case uncheckedLeaves = "unchecked_leaves"
         case sources
         case error
     }
@@ -432,6 +440,27 @@ struct PropagationInfo: Codable, Equatable {
 
     /// Count of leaves that exist but only landed shallow.
     var shallowCount: UInt32 { shallowLeaves ?? 0 }
+
+    /// Sampled leaves that couldn't be checked this time (see
+    /// `uncheckedLeaves`).
+    var uncheckedCount: UInt32 { uncheckedLeaves ?? 0 }
+
+    /// Checked chunks no route returned: confirmed missing or unconfirmed
+    /// (route starved). These are what "Push again" re-pushes. Unchecked
+    /// leaves are also short of `retrievableChunks` but were never asked
+    /// about, so they're excluded here.
+    var unreachableCount: UInt32 {
+        let notReturned = checkedChunks >= retrievableChunks ? checkedChunks - retrievableChunks : 0
+        return notReturned >= uncheckedCount ? notReturned - uncheckedCount : 0
+    }
+
+    /// Not stored safely *only* because some parts couldn't be checked:
+    /// nothing came back missing, the tree resolved, and no error. "Push
+    /// again" has no work here; checking again later is the remedy.
+    var isOnlyUnchecked: Bool {
+        !retrievable && totalChunks > 0 && (error ?? "").isEmpty
+            && uncheckedCount > 0 && unreachableCount == 0
+    }
 
     /// Short, plain-language verdict for a file row badge. Two clear
     /// states only — the file is either safely stored or it isn't — so the
