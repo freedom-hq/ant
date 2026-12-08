@@ -18,8 +18,8 @@
 //! A batch the file gains is usually one bought moments ago, which the
 //! storers refuse as "not found on-chain" until they have synced its
 //! creation block (bee's confirmation window, about 70 s, then 30 s of
-//! grace). The relay's pushes for it wait that window out from the
-//! reload, as a node's own pushes do after it buys a batch, instead of
+//! grace). The relay's pushes for it wait that window out from just
+//! after the reload, as a node's own pushes do after it buys a batch, instead of
 //! failing (issue #359). They wait out any failure in it, not only a
 //! stamp rejection: while some storers know the batch and others don't,
 //! a walk can also end in exhausted peers or a shallow receipt. A batch
@@ -397,8 +397,9 @@ impl RelayPolicy {
     /// after its creation block (issue #359). Each one is sent to the
     /// node on `commands` as [`ControlCommand::NoteFreshBatch`], so the
     /// node's pushes wait that window out, as for a batch it bought
-    /// itself, instead of failing. The window runs from the reload,
-    /// which follows the buy, so it never ends early. Batches listed
+    /// itself, instead of failing. The window runs from the note, which
+    /// follows the reload (by the age read below, at most
+    /// [`LISTED_AGE_TIMEOUT`]) and so the buy: it never ends early. Batches listed
     /// when the relay starts aren't sent.
     ///
     /// Not every batch an operator adds was just bought. Each one's age

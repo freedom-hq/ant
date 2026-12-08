@@ -183,16 +183,20 @@ const MAX_WS_MESSAGE: usize = 64 * 1024;
 /// Bee's `defaultStreamSubWorkers`, per queue.
 ///
 /// On the relay, a push of a batch it just listed is held for up to its
-/// propagation window (about 100 s from the reload, then the push's 12 s
+/// propagation window (about 100 s from the note, then the push's 12 s
 /// patience; issue #359), and holds one of these workers throughout, so
 /// a client's chunks past the first 8 wait in the queue. Every held push
 /// waits for the same event, the storers learning the batch, so they land
-/// together and the queue drains right after (pinned by
-/// `chunks_queued_behind_held_pushes_go_out_when_the_hold_lifts`). An
-/// upload job keeps at most 32 pushes in flight, each with a 2-minute
-/// timeout from dispatch: the queued ones overrun it only when the
-/// storers still don't know the batch at the window's end, a push that
-/// was going to fail either way.
+/// together and the queue starts draining right after (pinned by
+/// `chunks_queued_behind_held_pushes_go_out_when_the_hold_lifts`); it
+/// then drains 8 pushes at a time. A client keeps 32 pushes in flight
+/// (gateway `/bytes`, which fails the upload on one 2-minute push
+/// timeout) or 128 (upload jobs, which re-queue a timed-out push), each
+/// timed from dispatch. So a chunk queued behind the hold can pass that
+/// timeout when the storers learn the batch late in the window, or never
+/// do: up to 3 (`/bytes`) or 15 (upload jobs) rounds of pushes after the
+/// hold lifts. A re-queued push meanwhile gets `BUSY`, and once the
+/// first push lands, the replay is answered `OK` without a second push.
 const STREAM_WORKERS: usize = 8;
 /// Bee's `maxStreamQueueSize`, per queue.
 const STREAM_QUEUE: usize = 1024;
@@ -1279,10 +1283,11 @@ mod tests {
         deep_pushes: std::sync::atomic::AtomicUsize,
         /// Addresses `VerifyChunksPresent` was asked about; all present.
         verified: StdMutex<Vec<[u8; 32]>>,
-        /// A push of a chunk starting `held push` is answered no sooner
-        /// than this: the moment the storers learn a fresh batch, when
-        /// every held relayed push of it lands together (#359).
-        held_until: StdMutex<Option<tokio::time::Instant>>,
+        /// A push of a chunk starting `held push` is answered only once
+        /// this reads `false`: the moment the storers learn a fresh
+        /// batch, when every held relayed push of it lands together
+        /// (#359).
+        held: tokio::sync::watch::Sender<bool>,
     }
 
     impl Node {
@@ -1358,10 +1363,8 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
                 if wire[8..].starts_with(b"held push") {
-                    let until = *node.held_until.lock().unwrap();
-                    if let Some(until) = until {
-                        tokio::time::sleep_until(until).await;
-                    }
+                    let mut held = node.held.subscribe();
+                    let _ = held.wait_for(|h| !*h).await;
                 }
                 let span: [u8; 8] = wire[..8].try_into().unwrap();
                 let addr = ant_crypto::bmt_hash_with_span(&span, &wire[8..]).unwrap();
@@ -1421,7 +1424,7 @@ mod tests {
             postage_down: AtomicBool::new(false),
             deep_pushes: std::sync::atomic::AtomicUsize::new(0),
             verified: StdMutex::new(Vec::new()),
-            held_until: StdMutex::new(None),
+            held: tokio::sync::watch::channel(false).0,
         });
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCommand>(64);
         let n = node.clone();
@@ -2863,21 +2866,17 @@ mod tests {
     }
 
     /// R1-M4: a fresh batch's held pushes tie up the connection's
-    /// [`STREAM_WORKERS`], and the chunks behind them wait in the queue.
-    /// They all wait for the same thing, the storers learning the batch,
-    /// so the queue drains right after the hold lifts: a full client
-    /// window (the 32 pushes an upload job keeps in flight) is answered
-    /// about one hold after it was sent, not one hold per 8 chunks, which
-    /// is what keeps the queued ones inside the client's 2-minute push
-    /// timeout.
+    /// [`STREAM_WORKERS`], and the chunks behind them wait in the queue,
+    /// unpushed. They all wait for the same thing, the storers learning
+    /// the batch, so the whole queue goes out once the hold lifts: none
+    /// of it waits for a hold of its own. 32 is the client gateway's
+    /// `/bytes` push width; an upload job keeps 128 in flight.
     #[tokio::test]
     async fn chunks_queued_behind_held_pushes_go_out_when_the_hold_lifts() {
         const CLIENT_WINDOW: usize = 32;
-        const HOLD: Duration = Duration::from_millis(800);
         let (base, node, _, _) = serve_relay().await;
+        node.held.send_replace(true);
         let (mut ws, _) = connect(&base, "", &[], true).await.unwrap();
-        let started = tokio::time::Instant::now();
-        *node.held_until.lock().unwrap() = Some(started + HOLD);
         for i in 0..CLIENT_WINDOW {
             let (addr, wire) = cac(format!("held push {i}").as_bytes());
             send(
@@ -2886,20 +2885,24 @@ mod tests {
             )
             .await;
         }
-        // While the hold lasts only the workers' pushes reach the node;
-        // the rest are queued.
-        tokio::time::sleep(HOLD / 2).await;
+        // While the hold lasts, only the workers' pushes reach the node;
+        // the rest stay queued.
+        for _ in 0..500 {
+            if node.seen().len() >= STREAM_WORKERS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(node.seen().len(), STREAM_WORKERS);
+
+        // The hold lifts: every chunk is answered, the queued ones too.
+        node.held.send_replace(false);
         for _ in 0..CLIENT_WINDOW {
             let p = put_reply(&mut ws).await;
             assert_eq!((p.status, p.error.as_str()), (Status::Ok as i32, ""));
         }
         assert_eq!(node.seen().len(), CLIENT_WINDOW);
-        let took = started.elapsed();
-        assert!(
-            took < HOLD * 2,
-            "the queue drains when the hold lifts: {took:?} for a hold of {HOLD:?}"
-        );
     }
 
     /// R1-F1: the same owner-signed chunk and stamp replayed over and
