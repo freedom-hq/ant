@@ -97,6 +97,28 @@ struct StampEntry {
     /// upload mode, issue #345). Absent when they are pushed directly.
     #[serde(skip_serializing_if = "Option::is_none")]
     relay: Option<String>,
+    /// Ant extension, not in bee's shape: how many chunks this node has
+    /// stamped with the batch, so a client can show what was stored
+    /// (freedom-hq/pinnow#17). `utilization` is the fullest bucket's fill,
+    /// which decides when the batch is full but overstates a small upload
+    /// up to `2^bucketDepth` times.
+    ///
+    /// It is the issuer's slot count (`issued_chunks`), not a count of
+    /// distinct chunks. A chunk stamped again (a re-upload, a heal, a
+    /// retry) reuses its slot only while the issuer's `.stamps` records
+    /// hold that chunk; one stamped before the records existed, or whose
+    /// record was lost since (a corrupt record, a removed sidecar), takes
+    /// a new slot and counts again.
+    ///
+    /// It counts what this issuer's counters hold, so not stamps issued
+    /// into a data dir since lost. When antd adopted the batch with
+    /// counters carried over from a bee stamperstore, those counters are
+    /// in it from the start: stamps the bee node signed with the same key
+    /// count before this node uploads anything. Stamps another node signs
+    /// after that are not counted. A mutable batch's full bucket starts
+    /// over at zero, so past that it undercounts.
+    #[serde(rename = "stampedChunks")]
+    stamped_chunks: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,6 +166,7 @@ impl StampEntry {
             batch_ttl: PLACEHOLDER_BATCH_TTL_SECS,
             registered_secs_ago: view.registered_secs_ago,
             relay: view.relay.clone(),
+            stamped_chunks: view.issued_chunks,
         })
     }
 
@@ -911,6 +934,28 @@ mod tests {
         );
         assert!(expired.exists, "still on chain until evicted");
         assert_eq!(expired.batch_ttl, 0);
+    }
+
+    /// `stampedChunks` reports the chunks the issuer stamped, beside bee's
+    /// `utilization` (the fullest bucket): ten chunks in a depth-20 batch
+    /// fill one bucket slot each, not a sixteenth of the batch
+    /// (freedom-hq/pinnow#17).
+    #[test]
+    fn stamps_report_the_chunks_stamped_beside_the_fullest_bucket() {
+        let entry = StampEntry::from_view(&PostageStatusView {
+            usable: true,
+            enabled: true,
+            batch_id: format!("0x{}", hex::encode([0x44u8; 32])),
+            batch_depth: 20,
+            bucket_depth: 16,
+            issued_chunks: 10,
+            bucket_fill_max: 1,
+            ..PostageStatusView::default()
+        })
+        .unwrap();
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["stampedChunks"], 10);
+        assert_eq!(json["utilization"], 1);
     }
 
     /// `propagating` tells a client a fresh batch (wait, or just upload:
