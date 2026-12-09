@@ -45,9 +45,11 @@ pub const DEFAULT_GAS_PRICE_WEI: u64 = 2_000_000_000;
 
 /// `approve` on the BZZ ERC-20: ~50 k gas, capped at 100 k.
 pub const ERC20_APPROVE_GAS: u64 = 100_000;
-/// Gas limit of `PostageStamp.createBatch`, and of `topUp` and
-/// `increaseDepth` below: bee's floor for the same three writes
-/// (`transaction.DefaultGasLimit`, bee `ea7b459d`).
+/// Least gas `PostageStamp.createBatch` is signed with, and the same
+/// for `topUp` and `increaseDepth` below: bee's floor for these three
+/// writes (`transaction.DefaultGasLimit`, bee `ea7b459d`). Each write
+/// signs its estimate plus [`POSTAGE_GAS_MARGIN_PERCENT`] when that is
+/// more, and this floor when the estimate fails (issue #350).
 ///
 /// Their cost is set by the contract's state, not by the caller. Each
 /// one moves its batch in the contract's ordered batch tree
@@ -62,11 +64,24 @@ pub const ERC20_APPROVE_GAS: u64 = 100_000;
 /// A limit only caps a transaction: a mined one pays for the gas it
 /// used, except one that runs out, which pays for all of it.
 pub const POSTAGE_CREATE_BATCH_GAS: u64 = 1_000_000;
-/// Gas limit of `PostageStamp.topUp`; see [`POSTAGE_CREATE_BATCH_GAS`].
+/// Least gas `PostageStamp.topUp` is signed with; see
+/// [`POSTAGE_CREATE_BATCH_GAS`].
 pub const POSTAGE_TOP_UP_GAS: u64 = 1_000_000;
-/// Gas limit of `PostageStamp.increaseDepth`; see
+/// Least gas `PostageStamp.increaseDepth` is signed with; see
 /// [`POSTAGE_CREATE_BATCH_GAS`].
 pub const POSTAGE_INCREASE_DEPTH_GAS: u64 = 1_000_000;
+/// Percent a `PostageStamp` write adds to its gas estimate: bee's
+/// `GasBufferPercent` (issue #350). The estimate reads the contract's
+/// state when it is asked; the write meets the state of the block it
+/// lands in, a batch tree and an expired-batch sweep that may have grown.
+pub const POSTAGE_GAS_MARGIN_PERCENT: u64 = 33;
+/// Most gas a `PostageStamp` write is signed with (issue #350). A write
+/// whose estimate, with [`POSTAGE_GAS_MARGIN_PERCENT`] on top, needs
+/// more is refused before anything is signed
+/// ([`TxError::GasAboveCeiling`]). Three times bee's floor, so one write
+/// costs at most 0.006 xDAI at [`DEFAULT_GAS_PRICE_WEI`]; bee caps its
+/// estimates at 10,000,000 and signs the cap instead.
+pub const POSTAGE_GAS_CEILING: u64 = 3_000_000;
 /// `Chequebook.cashChequeBeneficiary` gas limit — bee uses ~115k in
 /// production; we round up to 200k so a cold paidOut slot or a
 /// 0-balance fail still has runway.
@@ -243,6 +258,26 @@ pub enum TxError {
         what: &'static str,
         sent: String,
         answered: String,
+    },
+    /// A `PostageStamp` write whose gas estimate, with
+    /// [`POSTAGE_GAS_MARGIN_PERCENT`] on top, needs more than
+    /// [`POSTAGE_GAS_CEILING`]: refused before anything was signed or
+    /// sent (issue #350). The same write may fit later, when the
+    /// contract's state costs less.
+    #[error(
+        "{write} needs {limit} gas (an estimate of {estimate} plus {margin} %), above ant's \
+         {ceiling} gas ceiling; nothing was sent",
+        margin = POSTAGE_GAS_MARGIN_PERCENT
+    )]
+    GasAboveCeiling {
+        /// The write, such as `PostageStamp.topUp`.
+        write: &'static str,
+        /// The node's `eth_estimateGas` answer.
+        estimate: u64,
+        /// The estimate with the margin: the limit the write would carry.
+        limit: u64,
+        /// [`POSTAGE_GAS_CEILING`].
+        ceiling: u64,
     },
 }
 
@@ -479,29 +514,121 @@ fn u256_be_word(v: &U256) -> [u8; 32] {
 
 // --- RPC helpers (write side) ---
 
+/// The block a nonce is read at
+/// ([`ChainClient::eth_get_transaction_count`]).
+#[cfg(feature = "chain-rpc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockTag {
+    /// `latest`: the next nonce after the account's last mined
+    /// transaction.
+    Latest,
+    /// `pending`: also counts the account's transactions the node holds
+    /// in its pool.
+    Pending,
+}
+
+#[cfg(feature = "chain-rpc")]
+impl BlockTag {
+    /// The tag as JSON-RPC spells it.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Pending => "pending",
+        }
+    }
+}
+
+/// A JSON-RPC answer's `result` quantity as a `u64`. An `error` member
+/// is an [`RpcError::Rpc`] holding the whole error object; a result that
+/// is no hex quantity, or doesn't fit a `u64`, is an [`RpcError::Decode`]
+/// naming `method`.
+#[cfg(feature = "chain-rpc")]
+fn quantity(v: &serde_json::Value, method: &str) -> Result<u64, RpcError> {
+    if let Some(err) = crate::rpc_error_json(v) {
+        return Err(RpcError::Rpc(err));
+    }
+    let s = crate::rpc_result_str(v)?;
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    let s = if s.is_empty() { "0" } else { s };
+    u64::from_str_radix(s, 16).map_err(|e| RpcError::Decode(format!("{method}: {e}")))
+}
+
 #[cfg(feature = "chain-rpc")]
 impl ChainClient {
-    /// Get the next nonce (`pending` block tag, so two back-to-back tx
-    /// submissions don't collide on the same nonce).
-    pub async fn eth_get_transaction_count_pending(
+    /// The account's nonce at `tag` (`eth_getTransactionCount`): at
+    /// [`BlockTag::Latest`] the next nonce after its last mined
+    /// transaction, at [`BlockTag::Pending`] after the ones the node also
+    /// holds in its pool. A transaction queue compares the two to tell a
+    /// mined nonce from one still pending, or to spot a transaction it
+    /// didn't send (issue #350).
+    pub async fn eth_get_transaction_count(
         &self,
         addr: &[u8; 20],
+        tag: BlockTag,
     ) -> Result<u64, RpcError> {
-        let params = json!([format!("0x{}", hex::encode(addr)), "pending"]);
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1u64,
             "method": "eth_getTransactionCount",
-            "params": params,
+            "params": [format!("0x{}", hex::encode(addr)), tag.as_str()],
         });
-        let v = self.rpc(&body).await?;
-        if let Some(err) = crate::rpc_error_json(&v) {
-            return Err(RpcError::Rpc(err));
-        }
-        let s = crate::rpc_result_str(&v)?;
-        let s = s.strip_prefix("0x").unwrap_or(s);
-        let s = if s.is_empty() { "0" } else { s };
-        u64::from_str_radix(s, 16).map_err(|e| RpcError::Decode(e.to_string()))
+        quantity(&self.rpc(&body).await?, "eth_getTransactionCount")
+    }
+
+    /// Get the next nonce (`pending` block tag, so two back-to-back tx
+    /// submissions don't collide on the same nonce):
+    /// [`Self::eth_get_transaction_count`] at [`BlockTag::Pending`].
+    pub async fn eth_get_transaction_count_pending(
+        &self,
+        addr: &[u8; 20],
+    ) -> Result<u64, RpcError> {
+        self.eth_get_transaction_count(addr, BlockTag::Pending)
+            .await
+    }
+
+    /// The node's gas price in wei (`eth_gasPrice`), for a caller that
+    /// prices its own transactions (issue #350). ant's own writes sign
+    /// [`DEFAULT_GAS_PRICE_WEI`] and never send this.
+    pub async fn eth_gas_price(&self) -> Result<u64, RpcError> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1u64,
+            "method": "eth_gasPrice",
+            "params": [],
+        });
+        quantity(&self.rpc(&body).await?, "eth_gasPrice")
+    }
+
+    /// The gas a call from `from` to `to` with `data` and `value` (wei)
+    /// would use (`eth_estimateGas`, issue #350). Sent with no block tag,
+    /// as bee sends its estimates, so the node estimates against its
+    /// latest state. A call that would revert is an [`RpcError::Rpc`]
+    /// holding the whole JSON-RPC error (`code`, `message` and the revert
+    /// `data`), as in [`Self::eth_call_from`].
+    ///
+    /// An estimate reads the state it is asked at, not the one the
+    /// transaction meets: a write whose cost moves with the contract's
+    /// state needs a margin on top, as the `PostageStamp` writes add
+    /// [`POSTAGE_GAS_MARGIN_PERCENT`].
+    pub async fn eth_estimate_gas(
+        &self,
+        from: &[u8; 20],
+        to: &[u8; 20],
+        data: &[u8],
+        value: U256,
+    ) -> Result<u64, RpcError> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1u64,
+            "method": "eth_estimateGas",
+            "params": [{
+                "from":  format!("0x{}", hex::encode(from)),
+                "to":    format!("0x{}", hex::encode(to)),
+                "data":  format!("0x{}", hex::encode(data)),
+                "value": format!("0x{value:x}"),
+            }],
+        });
+        quantity(&self.rpc(&body).await?, "eth_estimateGas")
     }
 
     /// Submit a pre-signed raw transaction. Returns the 32-byte tx hash
@@ -532,16 +659,28 @@ impl ChainClient {
         Ok(out)
     }
 
-    /// One-shot `eth_getTransactionReceipt`. Returns `Ok(None)` when the
-    /// tx isn't mined yet (or is unknown to the node), `Ok(Some(_))`
-    /// with the parsed logs once it is. Unlike [`Self::wait_for_receipt`]
-    /// this does not poll and does not treat a reverted tx as an error —
-    /// the recovery scan only reads logs from already-confirmed txs and
-    /// just needs whatever events are present.
+    /// One-shot `eth_getTransactionReceipt`, for a caller that polls on
+    /// its own schedule (a transaction queue, the deploy-lag check).
+    /// Returns `Ok(None)` when the tx isn't mined yet (or is unknown to
+    /// the node), and `Ok(Some(_))` once it is, with its
+    /// [`TxReceipt::status`]: [`TxStatus::Success`] for `status` `0x1`,
+    /// [`TxStatus::Reverted`] for `0x0`. Unlike
+    /// [`Self::wait_for_receipt`] this does not poll, and a reverted tx
+    /// is a receipt, not an error.
+    ///
+    /// Every error means "no verdict yet", never "failed":
+    /// - a receipt whose `transactionHash` is missing or isn't `tx_hash`
+    ///   is a [`TxError::HashMismatch`], checked before anything else in
+    ///   it, as in [`Self::wait_for_receipt`]: its logs would describe
+    ///   some other transaction (issues #284, #350);
+    /// - a receipt whose `status` is neither `0x1` nor `0x0`, or that has
+    ///   none, is a [`TxError::Decode`];
+    /// - a read that failed, or that the node refused, is a
+    ///   [`TxError::Rpc`].
     pub async fn eth_get_transaction_receipt(
         &self,
         tx_hash: &[u8; 32],
-    ) -> Result<Option<TxReceipt>, RpcError> {
+    ) -> Result<Option<TxReceipt>, TxError> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1u64,
@@ -550,24 +689,25 @@ impl ChainClient {
         });
         let v = self.rpc(&body).await?;
         if let Some(err) = crate::rpc_error_json(&v) {
-            return Err(RpcError::Rpc(err));
+            return Err(RpcError::Rpc(err).into());
         }
         let Some(receipt) = v.get("result").filter(|r| !r.is_null()) else {
             return Ok(None);
         };
-        let block_number = receipt
-            .get("blockNumber")
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        let logs = receipt.get("logs").and_then(|l| l.as_array()).map_or_else(
-            || Ok(Vec::new()),
-            |arr| arr.iter().map(parse_log).collect::<Result<Vec<_>, _>>(),
-        )?;
-        Ok(Some(TxReceipt {
-            tx_hash: *tx_hash,
-            block_number: parse_hex_u64(block_number).unwrap_or(0),
-            logs,
-        }))
+        check_receipt_hash(tx_hash, receipt)?;
+        let status = receipt.get("status");
+        let status = match status.and_then(serde_json::Value::as_str) {
+            Some("0x1") => TxStatus::Success,
+            Some("0x0") => TxStatus::Reverted,
+            _ => {
+                return Err(TxError::Decode(format!(
+                    "the receipt of 0x{} has no verdict: status {}, not 0x1 or 0x0",
+                    hex::encode(tx_hash),
+                    status.map_or_else(|| "missing".to_string(), ToString::to_string),
+                )))
+            }
+        };
+        receipt_with(tx_hash, receipt, status).map(Some)
     }
 
     /// Poll `eth_getTransactionReceipt` until the receipt arrives or
@@ -801,22 +941,8 @@ pub const RECEIPT_POLLS_OPEN_MAX: usize = 4;
 /// into a [`TxReceipt`] (see [`ChainClient::wait_for_receipt`]).
 #[cfg(feature = "chain-rpc")]
 fn receipt_for(tx_hash: &[u8; 32], receipt: &serde_json::Value) -> Result<TxReceipt, TxError> {
-    let answered = receipt
-        .get("transactionHash")
-        .and_then(|h| h.as_str())
-        .unwrap_or("");
-    if !answered.eq_ignore_ascii_case(&format!("0x{}", hex::encode(tx_hash))) {
-        return Err(TxError::HashMismatch {
-            what: "receipt transactionHash",
-            sent: hex::encode(tx_hash),
-            answered: answered.to_string(),
-        });
-    }
+    check_receipt_hash(tx_hash, receipt)?;
     let status = receipt.get("status").and_then(|s| s.as_str()).unwrap_or("");
-    let block_number = receipt
-        .get("blockNumber")
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
     if status != "0x1" {
         return Err(TxError::Reverted {
             receipt_status: status.to_string(),
@@ -828,6 +954,40 @@ fn receipt_for(tx_hash: &[u8; 32], receipt: &serde_json::Value) -> Result<TxRece
             gas_limit: None,
         });
     }
+    receipt_with(tx_hash, receipt, TxStatus::Success)
+}
+
+/// Refuse an `eth_getTransactionReceipt` result whose `transactionHash`
+/// is missing or isn't `tx_hash` ([`TxError::HashMismatch`]): its logs
+/// would describe some other transaction (issue #284).
+#[cfg(feature = "chain-rpc")]
+fn check_receipt_hash(tx_hash: &[u8; 32], receipt: &serde_json::Value) -> Result<(), TxError> {
+    let answered = receipt
+        .get("transactionHash")
+        .and_then(|h| h.as_str())
+        .unwrap_or("");
+    if answered.eq_ignore_ascii_case(&format!("0x{}", hex::encode(tx_hash))) {
+        return Ok(());
+    }
+    Err(TxError::HashMismatch {
+        what: "receipt transactionHash",
+        sent: hex::encode(tx_hash),
+        answered: answered.to_string(),
+    })
+}
+
+/// The [`TxReceipt`] of a receipt already checked against `tx_hash`,
+/// with `status`: its block number and parsed logs.
+#[cfg(feature = "chain-rpc")]
+fn receipt_with(
+    tx_hash: &[u8; 32],
+    receipt: &serde_json::Value,
+    status: TxStatus,
+) -> Result<TxReceipt, TxError> {
+    let block_number = receipt
+        .get("blockNumber")
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
     let logs = receipt.get("logs").and_then(|l| l.as_array()).map_or_else(
         || Ok(Vec::new()),
         |arr| arr.iter().map(parse_log).collect::<Result<Vec<_>, _>>(),
@@ -835,6 +995,7 @@ fn receipt_for(tx_hash: &[u8; 32], receipt: &serde_json::Value) -> Result<TxRece
     Ok(TxReceipt {
         tx_hash: *tx_hash,
         block_number: parse_hex_u64(block_number).unwrap_or(0),
+        status,
         logs,
     })
 }
@@ -896,12 +1057,28 @@ pub struct EventLog {
 }
 
 /// Tx receipt reduced to the fields the postage workflow needs:
-/// confirmation block number plus all emitted logs.
+/// confirmation block number, outcome, plus all emitted logs.
 #[derive(Debug, Clone)]
 pub struct TxReceipt {
     pub tx_hash: [u8; 32],
     pub block_number: u64,
+    /// Whether the transaction succeeded (the receipt's `status`).
+    /// Always [`TxStatus::Success`] in a receipt from
+    /// `ChainClient::wait_for_receipt`, which turns a revert into
+    /// [`TxError::Reverted`]; either value from the one-shot
+    /// `ChainClient::eth_get_transaction_receipt` (issue #350).
+    pub status: TxStatus,
     pub logs: Vec<EventLog>,
+}
+
+/// What a mined transaction's receipt says of it: its `status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxStatus {
+    /// `status` `0x1`: the transaction ran, and what it did stands.
+    Success,
+    /// `status` `0x0`: mined, and failed. Nothing it would have done
+    /// happened, but its nonce is used and its gas is paid.
+    Reverted,
 }
 
 /// Pull the new `batchId` out of a `createBatch` receipt by matching
@@ -1001,7 +1178,10 @@ impl Wallet {
 
     /// `PostageStamp.createBatch(...)`. Returns the receipt; pull the
     /// new batch id with [`extract_created_batch_id`], passing the same
-    /// `postage` address.
+    /// `postage` address. Signs its gas estimate plus
+    /// [`POSTAGE_GAS_MARGIN_PERCENT`], at least
+    /// [`POSTAGE_CREATE_BATCH_GAS`], and sends nothing past
+    /// [`POSTAGE_GAS_CEILING`] (issue #350).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_batch(
         &self,
@@ -1022,12 +1202,22 @@ impl Wallet {
             nonce,
             immutable,
         );
-        self.send_signed(client, *postage, data, POSTAGE_CREATE_BATCH_GAS)
-            .await
+        let gas = self
+            .postage_gas_limit(
+                client,
+                "PostageStamp.createBatch",
+                postage,
+                &data,
+                POSTAGE_CREATE_BATCH_GAS,
+            )
+            .await?;
+        self.send_signed(client, *postage, data, gas).await
     }
 
     /// `PostageStamp.topUp(batchId, topupAmountPerChunk)`. Re-fills an
-    /// existing batch's per-chunk balance, extending its TTL.
+    /// existing batch's per-chunk balance, extending its TTL. Its gas
+    /// limit comes from an estimate, as [`Self::create_batch`]'s does,
+    /// at least [`POSTAGE_TOP_UP_GAS`].
     pub async fn top_up(
         &self,
         client: &ChainClient,
@@ -1036,14 +1226,24 @@ impl Wallet {
         topup_per_chunk: U256,
     ) -> Result<TxReceipt, TxError> {
         let data = postage_top_up_calldata(batch_id, &topup_per_chunk);
-        self.send_signed(client, *postage, data, POSTAGE_TOP_UP_GAS)
-            .await
+        let gas = self
+            .postage_gas_limit(
+                client,
+                "PostageStamp.topUp",
+                postage,
+                &data,
+                POSTAGE_TOP_UP_GAS,
+            )
+            .await?;
+        self.send_signed(client, *postage, data, gas).await
     }
 
     /// `PostageStamp.increaseDepth(batchId, newDepth)` (a.k.a "dilute").
     /// Doubles capacity per +1 of `new_depth`; halves the per-chunk
     /// balance because the same total cost now covers twice the
-    /// chunks.
+    /// chunks. Its gas limit comes from an estimate, as
+    /// [`Self::create_batch`]'s does, at least
+    /// [`POSTAGE_INCREASE_DEPTH_GAS`].
     pub async fn increase_depth(
         &self,
         client: &ChainClient,
@@ -1052,8 +1252,54 @@ impl Wallet {
         new_depth: u8,
     ) -> Result<TxReceipt, TxError> {
         let data = postage_increase_depth_calldata(batch_id, new_depth);
-        self.send_signed(client, *postage, data, POSTAGE_INCREASE_DEPTH_GAS)
+        let gas = self
+            .postage_gas_limit(
+                client,
+                "PostageStamp.increaseDepth",
+                postage,
+                &data,
+                POSTAGE_INCREASE_DEPTH_GAS,
+            )
+            .await?;
+        self.send_signed(client, *postage, data, gas).await
+    }
+
+    /// The gas limit the `PostageStamp` write `write` (calldata `data`)
+    /// signs (issue #350): its estimate (`eth_estimateGas` from this
+    /// wallet, value 0) plus [`POSTAGE_GAS_MARGIN_PERCENT`], never below
+    /// `floor`, as bee sizes it. An estimate that passes
+    /// [`POSTAGE_GAS_CEILING`] with its margin fails the write here,
+    /// before anything is signed ([`TxError::GasAboveCeiling`]).
+    ///
+    /// An estimate that fails in any way (a refusal, a revert, no
+    /// answer, a host transport that doesn't serve the method, such as
+    /// Freedom's, which answers `-32601`) is logged and gives `floor`:
+    /// the limit these writes signed before they estimated, as bee does.
+    /// A write that then runs out of gas is never sent again from here.
+    ///
+    /// Asked before [`Self::send_signed`] takes the per-key sender lock,
+    /// and after any `approve` receipt the caller waited for: the
+    /// estimated call's `transferFrom` reverts without it.
+    async fn postage_gas_limit(
+        &self,
+        client: &ChainClient,
+        write: &'static str,
+        postage: &[u8; 20],
+        data: &[u8],
+        floor: u64,
+    ) -> Result<u64, TxError> {
+        match client
+            .eth_estimate_gas(&self.address, postage, data, U256::zero())
             .await
+        {
+            Ok(estimate) => postage_gas_from_estimate(write, estimate, floor),
+            Err(e) => {
+                // On one line so line coverage sees it run: its fields
+                // only evaluate when a subscriber listens.
+                tracing::warn!(write, floor, error = %e, "gas estimate failed, signing the floor");
+                Ok(floor)
+            }
+        }
     }
 
     /// `Chequebook.cashChequeBeneficiary(recipient, cumulativePayout, sig)`.
@@ -1335,6 +1581,175 @@ fn send_may_have_landed(e: &RpcError) -> bool {
     }
 }
 
+/// The gas limit of the `PostageStamp` write `write` from its gas
+/// `estimate`: the estimate plus [`POSTAGE_GAS_MARGIN_PERCENT`] in whole
+/// gas (bee's `gasLimit += gasLimit * 33 / 100`), at least `floor`, or
+/// [`TxError::GasAboveCeiling`] when that passes [`POSTAGE_GAS_CEILING`].
+/// An absurd estimate saturates rather than wraps, so it is refused too.
+#[cfg(feature = "chain-rpc")]
+fn postage_gas_from_estimate(
+    write: &'static str,
+    estimate: u64,
+    floor: u64,
+) -> Result<u64, TxError> {
+    let limit = estimate.saturating_add(estimate.saturating_mul(POSTAGE_GAS_MARGIN_PERCENT) / 100);
+    if limit > POSTAGE_GAS_CEILING {
+        return Err(TxError::GasAboveCeiling {
+            write,
+            estimate,
+            limit,
+            ceiling: POSTAGE_GAS_CEILING,
+        });
+    }
+    Ok(limit.max(floor))
+}
+
+/// Why a node refused an `eth_sendRawTransaction`, read from its
+/// JSON-RPC error by [`RpcError::send_rejection`] (issue #350), for a
+/// caller that runs its own transaction queue.
+///
+/// A class reports what the node said, not the chain's state. Settle a
+/// transaction with its receipt
+/// ([`ChainClient::eth_get_transaction_receipt`]) and the `latest` and
+/// `pending` nonces ([`ChainClient::eth_get_transaction_count`]) before
+/// acting on its class alone.
+#[cfg(feature = "chain-rpc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendRejection {
+    /// The node already holds a transaction with this hash. Usually it
+    /// is in the node's pool, but on Nethermind (and on Erigon up to
+    /// v3.8.3) it can also be already mined, and on Nethermind one the
+    /// node refused earlier in the same block.
+    AlreadyKnown,
+    /// The nonce is used: a transaction with it is mined, though not
+    /// necessarily this one.
+    NonceTooLow,
+    /// The gas price is too low: under the node's minimum or the base
+    /// fee, or too small a raise over the pooled transaction with the
+    /// same nonce. A higher gas price answers it. On Nethermind a resend
+    /// of a pooled transaction whose hash the node has forgotten reads
+    /// so too.
+    Underpriced,
+    /// Any other refusal (`insufficient funds`, `nonce too high`,
+    /// `intrinsic gas too low`, a full pool, ...), with the node's
+    /// message.
+    Other(String),
+}
+
+#[cfg(feature = "chain-rpc")]
+impl RpcError {
+    /// How a node refused the `eth_sendRawTransaction` that failed with
+    /// this error ([`SendRejection`], issue #350). `None` when the RPC
+    /// gave no answer ant could read ([`Self::Http`], [`Self::Body`],
+    /// [`Self::TooLarge`], [`Self::Decode`]): the transaction may be out,
+    /// so that is no refusal.
+    ///
+    /// The class comes from the error's `message` (its whole text when
+    /// it has none), lower-cased and matched by phrase, never by code:
+    /// almost every client answers `-32000` to all of these. The phrases
+    /// are those of geth, Nethermind (2.x, and the names 1.x answered),
+    /// Erigon, Besu and Reth, read from their sources on 2026-12-09.
+    ///
+    /// A node can also refuse a transaction and still answer its hash
+    /// (geth with a full pool), so a send's answer alone never settles a
+    /// transaction: see [`SendRejection`].
+    #[must_use]
+    pub fn send_rejection(&self) -> Option<SendRejection> {
+        match self {
+            Self::Rpc(text) => Some(classify_refusal(refusal_message(text))),
+            Self::Http(_) | Self::Body(_) | Self::TooLarge(_) | Self::Decode(_) => None,
+        }
+    }
+}
+
+/// The `message` of the JSON-RPC error object `text`, or `text` itself
+/// when it has none (or is no JSON object).
+#[cfg(feature = "chain-rpc")]
+fn refusal_message(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.to_string())
+}
+
+/// Lower-cased phrases of [`SendRejection::AlreadyKnown`]: geth from
+/// v1.9.11, Nethermind from 2.0.0, Erigon and Reth (`already known`);
+/// Nethermind up to 1.39 (`AlreadyKnown`); Erigon's race up to v3.8.3
+/// (`existing txn with same hash`, `tx` in v2). Besu's and old geth's
+/// `known transaction` is matched apart ([`says_known_transaction`]).
+#[cfg(feature = "chain-rpc")]
+const ALREADY_KNOWN_PHRASES: &[&str] = &[
+    "already known",
+    "alreadyknown",
+    "existing txn with same hash",
+    "existing tx with same hash",
+];
+
+/// Lower-cased phrases of [`SendRejection::NonceTooLow`]: every current
+/// client (`nonce too low`) and Nethermind up to 1.29 (`OldNonce`). Never
+/// a looser `nonce too`: a nonce too high or too far ahead is another
+/// refusal.
+#[cfg(feature = "chain-rpc")]
+const NONCE_TOO_LOW_PHRASES: &[&str] = &["nonce too low", "oldnonce"];
+
+/// Lower-cased phrases of [`SendRejection::Underpriced`], each a refusal
+/// a higher gas price answers.
+#[cfg(feature = "chain-rpc")]
+const UNDERPRICED_PHRASES: &[&str] = &[
+    // geth, Nethermind 2.x, Erigon, Besu, Reth.
+    "underpriced",
+    // Erigon: a replacement's raise too small; its `FEE_TOO_LOW` prefix.
+    "could not replace existing tx",
+    "fee too low",
+    "fee_too_low",
+    // Nethermind up to 1.39: `FeeTooLow`, `FeeTooLowToCompete`,
+    // `ReplacementNotAllowed`.
+    "feetoolow",
+    "replacementnotallowed",
+    // geth from v1.15.9.
+    "gas price below minimum",
+    // Besu.
+    "below configured minimum gas price",
+    "below current base fee",
+    // Reth.
+    "priority fee below minimum",
+    // geth's and Reth's state check of the fee cap.
+    "less than block base fee",
+];
+
+/// The [`SendRejection`] of a refusal whose message is `message`.
+#[cfg(feature = "chain-rpc")]
+fn classify_refusal(message: String) -> SendRejection {
+    let lower = message.to_lowercase();
+    let says = |phrases: &[&str]| phrases.iter().any(|p| lower.contains(p));
+    if says(ALREADY_KNOWN_PHRASES) || says_known_transaction(&lower) {
+        SendRejection::AlreadyKnown
+    } else if says(NONCE_TOO_LOW_PHRASES) {
+        SendRejection::NonceTooLow
+    } else if says(UNDERPRICED_PHRASES) {
+        SendRejection::Underpriced
+    } else {
+        SendRejection::Other(message)
+    }
+}
+
+/// Whether `lower` says `known transaction` with no letter right before
+/// it: Besu's `Known transaction`, and geth's `known transaction: <hash>`
+/// up to v1.9.10. Erigon's `unknown transaction type` is no such answer.
+#[cfg(feature = "chain-rpc")]
+fn says_known_transaction(lower: &str) -> bool {
+    lower.match_indices("known transaction").any(|(at, _)| {
+        !lower[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphabetic)
+    })
+}
+
 /// The lock every transaction signed by `address` holds from its nonce
 /// read until its receipt.
 ///
@@ -1564,6 +1979,7 @@ mod tests {
         let receipt = TxReceipt {
             tx_hash: [0u8; 32],
             block_number: 1,
+            status: TxStatus::Success,
             logs: vec![EventLog {
                 address: postage,
                 topics,
@@ -1589,6 +2005,7 @@ mod tests {
         let decoy = TxReceipt {
             tx_hash: [0u8; 32],
             block_number: 1,
+            status: TxStatus::Success,
             logs: vec![log([0x66; 20], [0xee; 32])],
         };
         assert_eq!(extract_created_batch_id(&decoy, &postage), None);
@@ -1826,12 +2243,17 @@ mod receipt_wait_tests {
         }))
     }
 
-    /// Answers the nonce and send reads a funding step makes before
-    /// its receipt wait; `receipt` scripts the polls.
+    /// Answers the estimate, nonce and send reads a funding step makes
+    /// before its receipt wait; `receipt` scripts the polls. It serves
+    /// no estimate (`-32601`), so a postage write signs its floor.
     fn chain(
         receipt: impl Fn(&serde_json::Value, usize) -> Reply + Send + Sync + 'static,
     ) -> Arc<Script> {
         Arc::new(move |req, n| match req["method"].as_str().unwrap() {
+            "eth_estimateGas" => Reply::Error(json!({
+                "code": -32601,
+                "message": "the method eth_estimateGas does not exist/is not available",
+            })),
             "eth_getTransactionCount" => Reply::Result(json!("0x0")),
             "eth_sendRawTransaction" => {
                 let raw = hex::decode(&req["params"][0].as_str().unwrap()[2..]).unwrap();
@@ -2513,6 +2935,556 @@ mod receipt_wait_tests {
     }
 }
 
+/// What a caller running its own transaction queue reads through
+/// `ChainClient` alone (issue #350): one-shot receipts, the gas price,
+/// gas estimates, nonces at a block tag, and why a send was refused.
+#[cfg(all(test, feature = "chain-rpc"))]
+mod queue_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Builds a JSON-RPC answer's `result` or `error` member for a request.
+    type Answer = dyn Fn(&serde_json::Value) -> serde_json::Value + Send + Sync;
+
+    /// A host transport that answers every request from `answer` (an
+    /// object holding the response's `result` or `error`) and keeps each
+    /// request it was asked.
+    struct Host {
+        answer: Box<Answer>,
+        seen: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl crate::ChainTransport for Host {
+        fn serve(&self, request_json: &str) -> Option<String> {
+            let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
+            let mut answer = (self.answer)(&req);
+            answer["jsonrpc"] = json!("2.0");
+            answer["id"] = req["id"].clone();
+            self.seen.lock().unwrap().push(req);
+            Some(answer.to_string())
+        }
+    }
+
+    /// A client that only a host answering with `answer` serves (its URL
+    /// is unroutable), and that host, to read the requests back.
+    fn served_by(
+        answer: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    ) -> (ChainClient, Arc<Host>) {
+        let host = Arc::new(Host {
+            answer: Box::new(answer),
+            seen: Mutex::default(),
+        });
+        let client = ChainClient::new("http://127.0.0.1:1").with_transport(Some(host.clone()));
+        (client, host)
+    }
+
+    /// The transaction every receipt test polls for.
+    const TX: [u8; 32] = [0x5a; 32];
+
+    fn tx_hex() -> String {
+        format!("0x{}", hex::encode(TX))
+    }
+
+    /// A receipt answer naming `hash` (no `transactionHash` for `None`)
+    /// with `status` (no `status` for `None`).
+    fn receipt(hash: Option<&str>, status: Option<serde_json::Value>) -> serde_json::Value {
+        let mut r = json!({"blockNumber": "0x10", "logs": []});
+        if let Some(h) = hash {
+            r["transactionHash"] = json!(h);
+        }
+        if let Some(s) = status {
+            r["status"] = s;
+        }
+        json!({ "result": r })
+    }
+
+    /// A polled receipt says whether its transaction succeeded, so a
+    /// queue tells a revert from a success; both are receipts.
+    #[tokio::test]
+    async fn a_polled_receipt_says_success_or_reverted() {
+        for (status, expected) in [("0x1", TxStatus::Success), ("0x0", TxStatus::Reverted)] {
+            let (client, _) = served_by(move |_| receipt(Some(&tx_hex()), Some(json!(status))));
+            let got = client
+                .eth_get_transaction_receipt(&TX)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.status, expected, "status {status}");
+            assert_eq!(got.tx_hash, TX);
+            assert_eq!(got.block_number, 0x10);
+        }
+    }
+
+    /// A status that is neither `0x1` nor `0x0`, or none, is no verdict;
+    /// neither is a refused read. Each is an error, so a queue polls
+    /// again instead of booking an outcome.
+    #[tokio::test]
+    async fn a_polled_receipt_with_no_verdict_is_an_error() {
+        for status in [Some(json!("0x2")), None, Some(json!(1))] {
+            let shown = status
+                .as_ref()
+                .map_or_else(|| "missing".to_string(), ToString::to_string);
+            let (client, _) = served_by(move |_| receipt(Some(&tx_hex()), status.clone()));
+            let err = client.eth_get_transaction_receipt(&TX).await.unwrap_err();
+            assert!(matches!(err, TxError::Decode(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "decode: the receipt of {} has no verdict: status {shown}, not 0x1 or 0x0",
+                    tx_hex()
+                )
+            );
+        }
+        let (client, _) =
+            served_by(|_| json!({"error": {"code": -32603, "message": "backend unavailable"}}));
+        let err = client.eth_get_transaction_receipt(&TX).await.unwrap_err();
+        assert!(matches!(err, TxError::Rpc(RpcError::Rpc(_))), "{err:?}");
+    }
+
+    /// Issue #284 for the one-shot read: a receipt naming another
+    /// transaction, or none, is refused, even when it has no status
+    /// either (the hash is checked first).
+    #[tokio::test]
+    async fn a_polled_receipt_naming_another_hash_is_refused() {
+        let other = format!("0x{}", "77".repeat(32));
+        for (hash, status) in [
+            (Some(other.clone()), Some(json!("0x1"))),
+            (Some(other.clone()), None),
+            (None, Some(json!("0x1"))),
+        ] {
+            let (client, _) = served_by(move |_| receipt(hash.as_deref(), status.clone()));
+            let err = client.eth_get_transaction_receipt(&TX).await.unwrap_err();
+            assert!(matches!(err, TxError::HashMismatch { .. }), "{err:?}");
+        }
+    }
+
+    /// A transaction not mined yet (or unknown to the node) polls as
+    /// `None`, asked for by its hash.
+    #[tokio::test]
+    async fn an_unmined_transaction_polls_as_none() {
+        let (client, host) = served_by(|_| json!({ "result": null }));
+        assert!(client
+            .eth_get_transaction_receipt(&TX)
+            .await
+            .unwrap()
+            .is_none());
+        let seen = host.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["method"], "eth_getTransactionReceipt");
+        assert_eq!(seen[0]["params"], json!([tx_hex()]));
+    }
+
+    /// A receipt `wait_for_receipt` returns reads `Success`: it still
+    /// turns a revert into `TxError::Reverted`.
+    #[tokio::test]
+    async fn a_waited_receipt_reads_success() {
+        let (client, _) = served_by(|_| receipt(Some(&tx_hex()), Some(json!("0x1"))));
+        let got = client
+            .wait_for_receipt(&TX, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(got.status, TxStatus::Success);
+        let (client, _) = served_by(|_| receipt(Some(&tx_hex()), Some(json!("0x0"))));
+        let err = client
+            .wait_for_receipt(&TX, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TxError::Reverted { .. }), "{err:?}");
+    }
+
+    /// `eth_gasPrice` reads the node's price, in wei.
+    #[tokio::test]
+    async fn the_gas_price_reads_in_wei() {
+        let (client, host) = served_by(|_| json!({"result": "0x77359400"}));
+        assert_eq!(client.eth_gas_price().await.unwrap(), 2_000_000_000);
+        let seen = host.seen.lock().unwrap().clone();
+        assert_eq!(seen[0]["method"], "eth_gasPrice");
+        assert_eq!(seen[0]["params"], json!([]));
+    }
+
+    /// An estimate asks for the call as it would be sent (`from`, `to`,
+    /// `data`, `value`) and names no block, as bee's estimate does, so
+    /// the node estimates against its latest state.
+    #[tokio::test]
+    async fn an_estimate_sends_from_to_data_and_value_and_no_block_tag() {
+        let (client, host) = served_by(|_| json!({"result": "0x9ab3d"}));
+        let gas = client
+            .eth_estimate_gas(&[0x11; 20], &[0x45; 20], &[0xde, 0xad], U256::zero())
+            .await
+            .unwrap();
+        assert_eq!(gas, 633_661);
+        client
+            .eth_estimate_gas(&[0x11; 20], &[0x45; 20], &[], U256::from(1_000u64))
+            .await
+            .unwrap();
+        let seen = host.seen.lock().unwrap().clone();
+        assert_eq!(seen[0]["method"], "eth_estimateGas");
+        assert_eq!(
+            seen[0]["params"],
+            json!([{
+                "from": format!("0x{}", "11".repeat(20)),
+                "to": format!("0x{}", "45".repeat(20)),
+                "data": "0xdead",
+                "value": "0x0",
+            }])
+        );
+        assert_eq!(seen[1]["params"][0]["value"], "0x3e8");
+        assert_eq!(seen[1]["params"][0]["data"], "0x");
+    }
+
+    /// A call that would revert comes back as the node's whole error, so
+    /// the caller can read why (`message`, the revert `data`).
+    #[tokio::test]
+    async fn a_reverted_estimate_returns_the_whole_error() {
+        let error = json!({
+            "code": 3,
+            "message": "execution reverted: ERC20: insufficient allowance",
+            "data": "0x08c379a0",
+        });
+        let answer = error.clone();
+        let (client, _) = served_by(move |_| json!({ "error": answer }));
+        let err = client
+            .eth_estimate_gas(&[1; 20], &[2; 20], &[], U256::zero())
+            .await
+            .unwrap_err();
+        // The error is kept as the JSON text of the node's `error` member.
+        let whole = error.to_string();
+        assert!(
+            matches!(&err, RpcError::Rpc(text) if *text == whole),
+            "{err:?}"
+        );
+    }
+
+    /// The nonce at `latest` and at `pending`, as asked: a queue compares
+    /// the two to tell a mined nonce from one still in the pool.
+    #[tokio::test]
+    async fn the_nonce_reads_at_latest_or_pending() {
+        let (client, host) = served_by(|req| match req["params"][1].as_str() {
+            Some("latest") => json!({"result": "0x4"}),
+            _ => json!({"result": "0x6"}),
+        });
+        let addr = [0x11; 20];
+        let latest = client
+            .eth_get_transaction_count(&addr, BlockTag::Latest)
+            .await
+            .unwrap();
+        let pending = client
+            .eth_get_transaction_count(&addr, BlockTag::Pending)
+            .await
+            .unwrap();
+        assert_eq!((latest, pending), (4, 6));
+        assert_eq!(
+            client
+                .eth_get_transaction_count_pending(&addr)
+                .await
+                .unwrap(),
+            6
+        );
+        let a = format!("0x{}", "11".repeat(20));
+        let seen = host.seen.lock().unwrap().clone();
+        assert!(seen
+            .iter()
+            .all(|r| r["method"] == "eth_getTransactionCount"));
+        let params: Vec<_> = seen.iter().map(|r| r["params"].clone()).collect();
+        assert_eq!(
+            params,
+            [
+                json!([a, "latest"]),
+                json!([a, "pending"]),
+                json!([a, "pending"])
+            ]
+        );
+    }
+
+    /// A quantity that doesn't fit a `u64`, or isn't hex, is a decode
+    /// error naming the read; a refused read is the node's error.
+    #[tokio::test]
+    async fn a_quantity_past_u64_is_a_decode_error() {
+        let (client, _) = served_by(|_| json!({"result": "0x10000000000000000"}));
+        let err = client.eth_gas_price().await.unwrap_err();
+        assert!(matches!(err, RpcError::Decode(_)), "{err:?}");
+        assert!(
+            err.to_string().starts_with("decode: eth_gasPrice: "),
+            "{err}"
+        );
+        let estimate = client
+            .eth_estimate_gas(&[1; 20], &[2; 20], &[], U256::zero())
+            .await;
+        assert!(matches!(estimate, Err(RpcError::Decode(_))), "{estimate:?}");
+        let nonce = client
+            .eth_get_transaction_count(&[1; 20], BlockTag::Latest)
+            .await;
+        assert!(matches!(nonce, Err(RpcError::Decode(_))), "{nonce:?}");
+
+        let (client, _) = served_by(|_| json!({"result": "0xffffffffffffffff"}));
+        assert_eq!(client.eth_gas_price().await.unwrap(), u64::MAX);
+        let (client, _) = served_by(|_| json!({"result": "0xzz"}));
+        let err = client.eth_gas_price().await.unwrap_err();
+        assert!(matches!(err, RpcError::Decode(_)), "{err:?}");
+        let unserved = json!({"code": -32601, "message": "the method eth_gasPrice does not exist"});
+        let (client, _) = served_by(move |_| json!({ "error": unserved.clone() }));
+        let err = client.eth_gas_price().await.unwrap_err();
+        assert!(matches!(err, RpcError::Rpc(_)), "{err:?}");
+    }
+
+    /// A node's refusal as `eth_send_raw_transaction` returns it.
+    fn refusal(message: &str) -> RpcError {
+        RpcError::Rpc(json!({"code": -32000, "message": message}).to_string())
+    }
+
+    /// [`SendRejection::Other`] carrying `message`.
+    fn other(message: &str) -> SendRejection {
+        SendRejection::Other(message.to_string())
+    }
+
+    /// Issue #350: the refusals each client sends, read from their
+    /// sources on 2026-12-09, classify alike.
+    #[test]
+    fn send_refusals_read_alike_across_clients() {
+        use SendRejection::{AlreadyKnown, NonceTooLow, Underpriced};
+        let geth_known = format!("known transaction: {}", "2c9e1fd3".repeat(8));
+        let cases = [
+            (
+                "geth 1.9.11+, Nethermind 2.x, Reth",
+                "already known",
+                AlreadyKnown,
+            ),
+            ("Erigon", "ALREADY_EXISTS: already known", AlreadyKnown),
+            ("Nethermind up to 1.39", "AlreadyKnown", AlreadyKnown),
+            ("Besu", "Known transaction", AlreadyKnown),
+            ("geth up to 1.9.10", geth_known.as_str(), AlreadyKnown),
+            (
+                "Erigon up to v3.8.3",
+                "INTERNAL_ERROR: existing txn with same hash",
+                AlreadyKnown,
+            ),
+            (
+                "Erigon v2",
+                "INTERNAL_ERROR: existing tx with same hash",
+                AlreadyKnown,
+            ),
+            (
+                "geth, Reth",
+                "nonce too low: next nonce 5, tx nonce 4",
+                NonceTooLow,
+            ),
+            ("Nethermind 1.30+", "nonce too low", NonceTooLow),
+            (
+                "Nethermind up to 1.29",
+                "OldNonce, Current nonce: 5, nonce of rejected tx: 4",
+                NonceTooLow,
+            ),
+            (
+                "Erigon up to v3.8.3",
+                "INTERNAL_ERROR: nonce too low",
+                NonceTooLow,
+            ),
+            ("Erigon main", "STALE: nonce too low", NonceTooLow),
+            ("Besu", "Nonce too low", NonceTooLow),
+            (
+                "geth, Nethermind 2.x, Reth",
+                "replacement transaction underpriced",
+                Underpriced,
+            ),
+            (
+                "geth blob pool",
+                "replacement transaction underpriced: new tx gas fee cap 1 <= 2 queued",
+                Underpriced,
+            ),
+            ("Besu", "Replacement transaction underpriced", Underpriced),
+            (
+                "Nethermind 2.x, Reth",
+                "transaction underpriced",
+                Underpriced,
+            ),
+            (
+                "Nethermind up to 1.39",
+                "ReplacementNotAllowed",
+                Underpriced,
+            ),
+            ("Nethermind up to 1.39", "FeeTooLow", Underpriced),
+            (
+                "Nethermind up to 1.29",
+                "FeeTooLow, Affordable gas price is 0",
+                Underpriced,
+            ),
+            ("Nethermind up to 1.39", "FeeTooLowToCompete", Underpriced),
+            (
+                "Erigon up to v3.8.3",
+                "INTERNAL_ERROR: could not replace existing tx",
+                Underpriced,
+            ),
+            (
+                "Erigon main",
+                "FEE_TOO_LOW: could not replace existing tx",
+                Underpriced,
+            ),
+            ("Erigon", "FEE_TOO_LOW: underpriced", Underpriced),
+            ("Erigon", "FEE_TOO_LOW: fee too low", Underpriced),
+            (
+                "geth 1.15.9+",
+                "transaction gas price below minimum: gas tip cap 1, minimum needed 2",
+                Underpriced,
+            ),
+            (
+                "Besu",
+                "Gas price below configured minimum gas price",
+                Underpriced,
+            ),
+            ("Besu", "Gas price below current base fee", Underpriced),
+            (
+                "Reth",
+                "transaction priority fee below minimum required priority fee 1",
+                Underpriced,
+            ),
+            (
+                "geth, Reth",
+                "max fee per gas less than block base fee: address 0x01, maxFeePerGas: 1, \
+                 baseFee: 2",
+                Underpriced,
+            ),
+        ];
+        for (client, message, expected) in cases {
+            assert_eq!(
+                refusal(message).send_rejection(),
+                Some(expected),
+                "{client}: {message}"
+            );
+        }
+        for (client, message) in [
+            (
+                "geth",
+                "insufficient funds for gas * price + value: balance 0, tx cost 1, overshot 1",
+            ),
+            ("geth, Nethermind 2.x", "nonce too high"),
+            ("Nethermind up to 1.39", "NonceTooFarInFuture"),
+            ("geth", "intrinsic gas too low: have 1, want 21000"),
+            ("geth, Reth", "exceeds block gas limit"),
+            ("geth, Reth", "txpool is full"),
+            (
+                "geth",
+                "tx fee (1.00 ether) exceeds the configured cap (1.00 ether)",
+            ),
+        ] {
+            assert_eq!(
+                refusal(message).send_rejection(),
+                Some(other(message)),
+                "{client}: {message}"
+            );
+        }
+    }
+
+    /// No answer, or one ant couldn't read, is no refusal: the
+    /// transaction may be out.
+    #[tokio::test]
+    async fn a_send_with_no_answer_is_no_refusal() {
+        let err = ChainClient::new("http://127.0.0.1:1")
+            .eth_send_raw_transaction(&[0u8; 8])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RpcError::Http(_)), "{err:?}");
+        assert_eq!(err.send_rejection(), None);
+        for err in [
+            RpcError::Body("not JSON".into()),
+            RpcError::TooLarge(16),
+            RpcError::Decode("eth_sendRawTransaction answered no hash".into()),
+        ] {
+            assert_eq!(err.send_rejection(), None, "{err:?}");
+        }
+    }
+
+    /// Erigon's `unknown transaction type` says no known transaction;
+    /// `known transaction` at the start or after a non-letter does.
+    #[test]
+    fn unknown_transaction_type_is_not_already_known() {
+        for message in [
+            "unknown transaction type: 3",
+            "INVALID: unknown transaction type: 4",
+        ] {
+            assert_eq!(
+                refusal(message).send_rejection(),
+                Some(other(message)),
+                "{message}"
+            );
+        }
+        for message in [
+            "Known transaction",
+            "known transaction: 0x01",
+            "rejected: known transaction",
+        ] {
+            assert_eq!(
+                refusal(message).send_rejection(),
+                Some(SendRejection::AlreadyKnown),
+                "{message}"
+            );
+        }
+    }
+
+    /// Only a nonce too low is [`SendRejection::NonceTooLow`]: one too
+    /// high, or too far ahead, is another refusal.
+    #[test]
+    fn nonce_too_high_is_not_nonce_too_low() {
+        for message in [
+            "nonce too high",
+            "nonce too high: tx nonce 9, gapped nonce 7",
+            "Nonce too high",
+            "nonce too far in future",
+            "NonceGap",
+            "nonce gap too large: transaction nonce is too far ahead of sender's on-chain nonce",
+            "Transaction nonce is too distant from current sender nonce",
+        ] {
+            assert_eq!(
+                refusal(message).send_rejection(),
+                Some(other(message)),
+                "{message}"
+            );
+        }
+    }
+
+    /// An error with no `message`, or no JSON object at all, is read from
+    /// its whole text; case and the words around a phrase don't matter.
+    #[test]
+    fn a_refusal_without_a_message_reads_its_whole_text() {
+        assert_eq!(
+            RpcError::Rpc("already known".into()).send_rejection(),
+            Some(SendRejection::AlreadyKnown)
+        );
+        for text in [r#"{"code":-32000}"#, r#"{"code":-32000,"message":7}"#] {
+            assert_eq!(
+                RpcError::Rpc(text.into()).send_rejection(),
+                Some(other(text)),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            RpcError::Rpc(r#"{"code":-32010,"message":"Transaction ALREADY KNOWN here"}"#.into())
+                .send_rejection(),
+            Some(SendRejection::AlreadyKnown)
+        );
+    }
+
+    /// The classifier reads the error `eth_send_raw_transaction` returns
+    /// for a node's refusal, here through a host transport: a `-32000`
+    /// on a send is the node's answer, never a fall-through.
+    #[tokio::test]
+    async fn a_refused_send_classifies_through_the_client() {
+        let refusal = json!({"code": -32000, "message": "nonce too low: next nonce 5, tx nonce 4"});
+        let (client, _) = served_by(move |_| json!({ "error": refusal.clone() }));
+        let err = client
+            .eth_send_raw_transaction(&[0u8; 8])
+            .await
+            .unwrap_err();
+        assert_eq!(err.send_rejection(), Some(SendRejection::NonceTooLow));
+        let funds = "insufficient funds for gas * price + value: balance 0, tx cost 1, overshot 1";
+        let (client, _) = served_by(move |_| json!({"error": {"code": -32000, "message": funds}}));
+        let err = client
+            .eth_send_raw_transaction(&[0u8; 8])
+            .await
+            .unwrap_err();
+        assert_eq!(err.send_rejection(), Some(other(funds)));
+    }
+}
+
 /// Gas limits of the `PostageStamp` writes, and how a failed receipt
 /// reads (issue #85): against a scripted chain that charges gas by
 /// call, the way the deployed contracts do.
@@ -2526,23 +3498,64 @@ mod gas_limit_tests {
     /// whether it succeeded, and the gas it used.
     type Verdict = dyn Fn([u8; 4], u64) -> (bool, u64) + Send + Sync;
 
-    /// A chain whose every mined transaction is judged by `verdict`. The
-    /// selector and gas limit of each transaction ant signed are kept,
-    /// in sending order.
+    /// Answers an `eth_estimateGas` request: an object holding the
+    /// response's `result` or `error`, or `None` to not serve it (the
+    /// request then falls through to the unroutable URL).
+    type Estimate = dyn Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync;
+
+    /// A chain whose every mined transaction is judged by `verdict`, and
+    /// whose gas estimates `estimate` answers. The methods asked, each
+    /// estimate request's `params`, and the selector and gas limit of
+    /// each transaction ant signed are kept, in order.
     struct GasChain {
         verdict: Box<Verdict>,
+        estimate: Box<Estimate>,
         mined: Mutex<u64>,
         sent: Mutex<HashMap<String, ([u8; 4], u64)>>,
         limits: Mutex<Vec<([u8; 4], u64)>>,
+        methods: Mutex<Vec<String>>,
+        estimates: Mutex<Vec<serde_json::Value>>,
     }
 
     impl GasChain {
+        /// A chain that, like Freedom's bridge, serves no estimate: it
+        /// answers `eth_estimateGas` with `-32601`, so every postage write
+        /// signs its floor.
         fn new(verdict: impl Fn([u8; 4], u64) -> (bool, u64) + Send + Sync + 'static) -> Arc<Self> {
+            Self::with_estimate(
+                verdict,
+                Box::new(|_| {
+                    Some(json!({"error": {
+                        "code": -32601,
+                        "message": "the method eth_estimateGas does not exist/is not available",
+                    }}))
+                }),
+            )
+        }
+
+        /// A chain that estimates every call at `gas`.
+        fn estimating(
+            verdict: impl Fn([u8; 4], u64) -> (bool, u64) + Send + Sync + 'static,
+            gas: u64,
+        ) -> Arc<Self> {
+            Self::with_estimate(
+                verdict,
+                Box::new(move |_| Some(json!({ "result": format!("0x{gas:x}") }))),
+            )
+        }
+
+        fn with_estimate(
+            verdict: impl Fn([u8; 4], u64) -> (bool, u64) + Send + Sync + 'static,
+            estimate: Box<Estimate>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 verdict: Box::new(verdict),
+                estimate,
                 mined: Mutex::new(0),
                 sent: Mutex::new(HashMap::new()),
                 limits: Mutex::new(Vec::new()),
+                methods: Mutex::new(Vec::new()),
+                estimates: Mutex::new(Vec::new()),
             })
         }
 
@@ -2550,12 +3563,30 @@ mod gas_limit_tests {
         fn client(self: &Arc<Self>) -> ChainClient {
             ChainClient::new("http://127.0.0.1:1").with_transport(Some(self.clone()))
         }
+
+        /// The gas limits ant signed, in sending order.
+        fn limits(&self) -> Vec<u64> {
+            self.limits
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|&(_, l)| l)
+                .collect()
+        }
     }
 
     impl crate::ChainTransport for GasChain {
         fn serve(&self, request_json: &str) -> Option<String> {
             let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
             let method = req["method"].as_str().unwrap();
+            self.methods.lock().unwrap().push(method.to_string());
+            if method == "eth_estimateGas" {
+                self.estimates.lock().unwrap().push(req["params"].clone());
+                let mut answer = (self.estimate)(&req)?;
+                answer["jsonrpc"] = json!("2.0");
+                answer["id"] = req["id"].clone();
+                return Some(answer.to_string());
+            }
             let result = match method {
                 "eth_getTransactionCount" => json!(format!("0x{:x}", *self.mined.lock().unwrap())),
                 "eth_sendRawTransaction" => {
@@ -2750,5 +3781,223 @@ mod gas_limit_tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "transaction reverted: 0x0");
+    }
+
+    /// Issue #350: each write signs its estimate plus a third, bee's
+    /// rule, when that is above the floor. The estimate asks for the
+    /// write as it will be sent (from the wallet, to the postage
+    /// contract, its calldata, value 0) and goes out before the send's
+    /// nonce read, so before the per-key sender lock is taken.
+    #[tokio::test]
+    async fn a_postage_write_signs_its_estimate_plus_a_third() {
+        let chain = GasChain::estimating(needs(21_000), 1_500_000);
+        let client = chain.client();
+        let wallet = Wallet::new([0x90; 32], GNOSIS_CHAIN_ID).unwrap();
+        let owner = *wallet.address();
+        wallet
+            .create_batch(
+                &client,
+                &POSTAGE,
+                &owner,
+                U256::one(),
+                20,
+                16,
+                &[1; 32],
+                false,
+            )
+            .await
+            .unwrap();
+        wallet
+            .top_up(&client, &POSTAGE, &BATCH, U256::one())
+            .await
+            .unwrap();
+        wallet
+            .increase_depth(&client, &POSTAGE, &BATCH, 21)
+            .await
+            .unwrap();
+        assert_eq!(chain.limits(), [1_995_000; 3]);
+
+        let calldata = [
+            postage_create_batch_calldata(&owner, &U256::one(), 20, 16, &[1; 32], false),
+            postage_top_up_calldata(&BATCH, &U256::one()),
+            postage_increase_depth_calldata(&BATCH, 21),
+        ];
+        let estimates = chain.estimates.lock().unwrap().clone();
+        assert_eq!(estimates.len(), 3);
+        for (params, data) in estimates.iter().zip(&calldata) {
+            assert_eq!(
+                *params,
+                json!([{
+                    "from": format!("0x{}", hex::encode(owner)),
+                    "to": format!("0x{}", hex::encode(POSTAGE)),
+                    "data": format!("0x{}", hex::encode(data)),
+                    "value": "0x0",
+                }])
+            );
+        }
+        let methods = chain.methods.lock().unwrap().clone();
+        let methods: Vec<&str> = methods
+            .iter()
+            .map(String::as_str)
+            .filter(|m| *m != "eth_getTransactionReceipt")
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "eth_estimateGas",
+                "eth_getTransactionCount",
+                "eth_sendRawTransaction"
+            ]
+            .repeat(3)
+        );
+    }
+
+    /// An estimate whose third on top stays under the floor signs the
+    /// floor; one just above it signs its own figure, in whole gas
+    /// (751,881 plus 248,120 is 1,000,001).
+    #[tokio::test]
+    async fn a_small_estimate_signs_the_floor() {
+        let wallet = Wallet::new([0x91; 32], GNOSIS_CHAIN_ID).unwrap();
+        for (estimate, signed) in [
+            (21_000, POSTAGE_TOP_UP_GAS),
+            (751_880, POSTAGE_TOP_UP_GAS),
+            (751_881, 1_000_001),
+        ] {
+            let chain = GasChain::estimating(needs(21_000), estimate);
+            wallet
+                .top_up(&chain.client(), &POSTAGE, &BATCH, U256::one())
+                .await
+                .unwrap();
+            assert_eq!(chain.limits(), [signed], "estimate {estimate}");
+        }
+    }
+
+    /// An estimate that fails in any way signs the floor, as bee does,
+    /// and the write still goes out and confirms: a `-32601` (Freedom's
+    /// bridge), a revert, and no answer at all (the host can't serve it
+    /// and the URL refuses the connection).
+    #[tokio::test]
+    async fn a_failed_estimate_signs_the_floor() {
+        let wallet = Wallet::new([0x92; 32], GNOSIS_CHAIN_ID).unwrap();
+        let failures: [(&str, Box<Estimate>); 3] = [
+            (
+                "-32601",
+                Box::new(|_| {
+                    Some(json!({"error": {"code": -32601, "message": "method not found"}}))
+                }),
+            ),
+            (
+                "a revert",
+                Box::new(|_| {
+                    Some(json!({"error": {
+                        "code": 3,
+                        "message": "execution reverted",
+                        "data": "0x",
+                    }}))
+                }),
+            ),
+            ("no answer", Box::new(|_| None)),
+        ];
+        for (how, estimate) in failures {
+            let chain = GasChain::with_estimate(needs(633_661), estimate);
+            let topped_up = wallet
+                .top_up(&chain.client(), &POSTAGE, &BATCH, U256::one())
+                .await;
+            assert!(topped_up.is_ok(), "{how}: {}", topped_up.unwrap_err());
+            assert_eq!(chain.limits(), [POSTAGE_TOP_UP_GAS], "{how}");
+        }
+    }
+
+    /// Issue #350: an estimate that, with its third on top, passes the
+    /// 3,000,000 ceiling fails the write before anything is signed: no
+    /// nonce read, no send, and an error that says so, for each write.
+    #[tokio::test]
+    async fn an_estimate_past_the_ceiling_sends_nothing() {
+        let chain = GasChain::estimating(needs(21_000), 2_300_000);
+        let client = chain.client();
+        let wallet = Wallet::new([0x93; 32], GNOSIS_CHAIN_ID).unwrap();
+        let err = wallet
+            .top_up(&client, &POSTAGE, &BATCH, U256::one())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "PostageStamp.topUp needs 3059000 gas (an estimate of 2300000 plus 33 %), above \
+             ant's 3000000 gas ceiling; nothing was sent"
+        );
+        assert!(
+            matches!(
+                err,
+                TxError::GasAboveCeiling {
+                    write: "PostageStamp.topUp",
+                    estimate: 2_300_000,
+                    limit: 3_059_000,
+                    ceiling: POSTAGE_GAS_CEILING,
+                }
+            ),
+            "{err:?}"
+        );
+        let owner = *wallet.address();
+        let created = wallet
+            .create_batch(
+                &client,
+                &POSTAGE,
+                &owner,
+                U256::one(),
+                20,
+                16,
+                &[1; 32],
+                false,
+            )
+            .await;
+        assert!(
+            matches!(
+                created,
+                Err(TxError::GasAboveCeiling {
+                    write: "PostageStamp.createBatch",
+                    ..
+                })
+            ),
+            "{created:?}"
+        );
+        let deepened = wallet.increase_depth(&client, &POSTAGE, &BATCH, 21).await;
+        assert!(
+            matches!(
+                deepened,
+                Err(TxError::GasAboveCeiling {
+                    write: "PostageStamp.increaseDepth",
+                    ..
+                })
+            ),
+            "{deepened:?}"
+        );
+        assert_eq!(*chain.methods.lock().unwrap(), ["eth_estimateGas"; 3]);
+        assert_eq!(chain.limits(), Vec::<u64>::new());
+    }
+
+    /// The ceiling's edge: 2,255,639 plus a third is 2,999,999 and signs;
+    /// 2,255,640 plus a third is 3,000,001 and is refused, as is an
+    /// absurd estimate, whose margin saturates instead of wrapping.
+    #[tokio::test]
+    async fn the_ceiling_takes_2999999_and_refuses_3000001() {
+        let wallet = Wallet::new([0x94; 32], GNOSIS_CHAIN_ID).unwrap();
+        let chain = GasChain::estimating(needs(21_000), 2_255_639);
+        wallet
+            .top_up(&chain.client(), &POSTAGE, &BATCH, U256::one())
+            .await
+            .unwrap();
+        assert_eq!(chain.limits(), [2_999_999]);
+        for (estimate, limit) in [(2_255_640, 3_000_001), (u64::MAX, u64::MAX)] {
+            let chain = GasChain::estimating(needs(21_000), estimate);
+            let err = wallet
+                .top_up(&chain.client(), &POSTAGE, &BATCH, U256::one())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, TxError::GasAboveCeiling { limit: l, .. } if l == limit),
+                "estimate {estimate}: {err:?}"
+            );
+            assert_eq!(chain.limits(), Vec::<u64>::new());
+        }
     }
 }

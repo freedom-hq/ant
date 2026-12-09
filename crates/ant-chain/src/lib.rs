@@ -1098,8 +1098,20 @@ mod transport_seam_tests {
             .await
             .unwrap();
         client.eth_send_raw_transaction(&[0u8; 8]).await.unwrap();
+        // The host's bare word is no receipt for this hash, so the read
+        // refuses it (issue #350); the host was still the one asked.
         client
             .eth_get_transaction_receipt(&[3u8; 32])
+            .await
+            .unwrap_err();
+        // A transaction queue's reads (issue #350).
+        client.eth_gas_price().await.unwrap();
+        client
+            .eth_estimate_gas(&[1u8; 20], &[2u8; 20], &[], primitive_types::U256::zero())
+            .await
+            .unwrap();
+        client
+            .eth_get_transaction_count(&[1u8; 20], tx::BlockTag::Latest)
             .await
             .unwrap();
 
@@ -1114,6 +1126,9 @@ mod transport_seam_tests {
                 "eth_getTransactionCount",
                 "eth_sendRawTransaction",
                 "eth_getTransactionReceipt",
+                "eth_gasPrice",
+                "eth_estimateGas",
+                "eth_getTransactionCount",
             ],
         );
         assert_eq!(stub.hits(), 0);

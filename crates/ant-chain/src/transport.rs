@@ -10,8 +10,20 @@
 //! The seam is deliberately **transport, not policy**: ant keeps issuing
 //! precisely the requests it issued before (`eth_call`, `eth_getBalance`,
 //! `eth_getLogs`, `eth_getTransactionReceipt`, `eth_sendRawTransaction`,
-//! `eth_getTransactionCount`, `eth_blockNumber`, `eth_getCode`), and the
-//! transport only decides *where* they are answered.
+//! `eth_getTransactionCount`, `eth_blockNumber`, `eth_getCode`,
+//! `eth_chainId`), and the transport only decides *where* they are
+//! answered.
+//!
+//! Two more methods go through it since issue #350:
+//!
+//! - **`eth_estimateGas`**, which ant sends before each postage write
+//!   (`createBatch`, `topUp`, `increaseDepth`) to size its gas limit. A
+//!   failed estimate, including an error answer such as the `-32601` of
+//!   a host that doesn't serve the method, makes the write sign bee's
+//!   1,000,000 gas floor
+//!   ([`POSTAGE_CREATE_BATCH_GAS`](crate::tx::POSTAGE_CREATE_BATCH_GAS)).
+//! - **`eth_gasPrice`**, which ant sends only when a caller asks
+//!   ([`ChainClient::eth_gas_price`](crate::ChainClient::eth_gas_price)).
 //!
 //! # Can't-serve
 //!

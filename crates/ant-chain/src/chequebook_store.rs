@@ -383,8 +383,10 @@ pub const DEPLOY_LAG_GRACE: std::time::Duration = std::time::Duration::from_mins
 /// startup on the first stamp buy). Only for a chequebook we deployed ourselves — the
 /// record carries its deploy tx — and only within [`DEPLOY_LAG_GRACE`]
 /// of the record being written: `true` then when that tx's receipt isn't
-/// visible or can't be read (unconfirmed, not "no"), or shows the
-/// factory deploying `cb` (registered by construction). A visible
+/// visible or can't be read (unconfirmed, not "no"; a receipt naming
+/// another transaction, or with no `status` verdict, can't be read
+/// either), or shows the factory deploying `cb` (registered by
+/// construction). A visible
 /// receipt without that deploy lets the "not registered" stand, as does
 /// a record without a deploy tx (a rediscovered chequebook) or one older
 /// than the grace (a backend doesn't lag for that long; a record whose
@@ -3001,6 +3003,69 @@ mod tests {
         assert!(e.contains("receipt transactionHash"), "{e}");
         assert_eq!(sent, ["deploy"], "no deposit");
         assert!(!persisted);
+    }
+
+    /// Issue #350: a deploy receipt naming another transaction, or with
+    /// no `status` verdict, can't be read, so within the grace the
+    /// factory's "not registered" may still be lag. Our own receipt
+    /// without the deploy lets the "no" stand.
+    #[cfg(feature = "chain-rpc")]
+    #[tokio::test]
+    async fn a_deploy_receipt_naming_another_hash_reads_as_lag() {
+        /// Answers every receipt read with this `result`.
+        struct Receipt(serde_json::Value);
+        impl crate::transport::ChainTransport for Receipt {
+            fn serve(&self, request_json: &str) -> Option<String> {
+                let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
+                assert_eq!(req["method"], "eth_getTransactionReceipt");
+                Some(
+                    serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": self.0})
+                        .to_string(),
+                )
+            }
+        }
+        async fn lag(path: &std::path::Path, cb: &[u8; 20], result: serde_json::Value) -> bool {
+            let client = crate::ChainClient::new("http://127.0.0.1:1")
+                .with_transport(Some(std::sync::Arc::new(Receipt(result))));
+            not_registered_may_be_lag(&client, path, cb).await
+        }
+
+        let dir = std::env::temp_dir().join(format!("ant-cb-lag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chequebook.json");
+        let cb = [0x11u8; 20];
+        let ours = format!("0x{}", "5a".repeat(32));
+        persist_chequebook(
+            &path,
+            &ChequebookFile {
+                deploy_tx: ours.clone(),
+                ..ChequebookFile::rediscovered(&cb, &[0x22u8; 20])
+            },
+        )
+        .unwrap();
+        let receipt = |hash: &str, status: Option<&str>| {
+            let mut r =
+                serde_json::json!({"transactionHash": hash, "blockNumber": "0x1", "logs": []});
+            if let Some(s) = status {
+                r["status"] = serde_json::json!(s);
+            }
+            r
+        };
+        let other = format!("0x{}", "77".repeat(32));
+
+        assert!(
+            !lag(&path, &cb, receipt(&ours, Some("0x1"))).await,
+            "our receipt without the deploy: the no stands"
+        );
+        assert!(
+            lag(&path, &cb, receipt(&other, Some("0x1"))).await,
+            "another transaction's receipt"
+        );
+        assert!(
+            lag(&path, &cb, receipt(&ours, None)).await,
+            "our receipt without a verdict"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Issue #284 (b): a factory log naming a chequebook issued by
