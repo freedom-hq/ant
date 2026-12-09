@@ -169,7 +169,13 @@ impl ant_chain::ChainTransport for HostChainTransport {
 /// Install a host-provided JSON-RPC transport for every chain request
 /// this handle makes — `eth_call`, `eth_getBalance`, `eth_getLogs`,
 /// `eth_getTransactionReceipt`, `eth_sendRawTransaction`,
-/// `eth_getTransactionCount`, `eth_blockNumber`, `eth_getCode`.
+/// `eth_getTransactionCount`, `eth_blockNumber`, `eth_getCode`,
+/// `eth_chainId`, and `eth_estimateGas`, which is sent before each
+/// postage write (`createBatch`, `topUp`, `increaseDepth`; issue #350).
+///
+/// A host that doesn't serve `eth_estimateGas` answers it with an error,
+/// as Freedom's bridge answers `-32601`: the estimate fails and the
+/// postage write signs bee's 1,000,000 gas floor.
 ///
 /// `transport` is called with a complete JSON-RPC request body and must
 /// return either:

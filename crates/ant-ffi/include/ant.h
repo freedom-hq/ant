@@ -1378,8 +1378,14 @@ typedef char *(*ant_chain_transport)(const char *request_json, void *host_ctx);
  * transport for every chain request this handle makes: eth_call,
  * eth_getBalance, eth_getLogs, eth_getTransactionReceipt,
  * eth_sendRawTransaction, eth_getTransactionCount, eth_blockNumber,
- * eth_getCode. Ant keeps issuing exactly the requests it issues without
- * a transport — the transport only decides where they are answered.
+ * eth_getCode, eth_chainId, and eth_estimateGas, which is sent before
+ * each postage write (createBatch, topUp, increaseDepth; issue #350).
+ * Ant keeps issuing exactly the requests it issues without a
+ * transport — the transport only decides where they are answered.
+ *
+ * A host that does not serve eth_estimateGas answers it with an error,
+ * as Freedom's bridge answers -32601: the estimate fails and the
+ * postage write signs bee's 1,000,000 gas floor.
  *
  * Can't-serve, both of which fall back to the configured gnosis_rpc URL:
  *   * a NULL return from the callback; and

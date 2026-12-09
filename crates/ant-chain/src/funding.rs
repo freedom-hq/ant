@@ -55,9 +55,11 @@ pub const POSTAGE_BUCKET_DEPTH: u8 = 16;
 /// top of the swap input. A first xDAI buy submits up to six
 /// transactions (helper deploy, swap, approve, `createBatch`, then the
 /// one-time chequebook deploy and its deposit transfer), about
-/// 0.007 xDAI at the 2 gwei default. 0.015 xDAI keeps that comfortable:
-/// running the wallet dry right before the chequebook step would leave
-/// settlement off, which is the failure #73 fixed.
+/// 0.007 xDAI at the 2 gwei default, and at most 0.0114 xDAI when
+/// `createBatch`'s gas estimate takes it to
+/// [`crate::tx::POSTAGE_GAS_CEILING`] (issue #350). 0.015 xDAI keeps that
+/// comfortable: running the wallet dry right before the chequebook step
+/// would leave settlement off, which is the failure #73 fixed.
 pub const GAS_RESERVE_WEI: u128 = 15_000_000_000_000_000;
 
 /// Slippage and fee buffer on the fair-value swap input: we send
@@ -1429,6 +1431,9 @@ mod tests {
                 "eth_getCode" if self.no_helper => json!("0x"),
                 "eth_getCode" => json!("0x6080"),
                 "eth_getTransactionCount" => json!("0x0"),
+                // `createBatch` estimates first (issue #350): #85's
+                // 633,661 gas, which signs bee's 1,000,000 floor.
+                "eth_estimateGas" => json!("0x9ab3d"),
                 "eth_sendRawTransaction" => {
                     let raw = hex::decode(&req["params"][0].as_str().unwrap()[2..]).unwrap();
                     let to: Vec<u8> = rlp::Rlp::new(&raw).at(3).unwrap().data().unwrap().to_vec();

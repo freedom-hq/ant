@@ -654,6 +654,7 @@ mod tests {
         let receipt = crate::tx::TxReceipt {
             tx_hash: [0u8; 32],
             block_number: 1,
+            status: crate::tx::TxStatus::Success,
             logs: vec![crate::tx::EventLog {
                 address: GNOSIS_CHEQUEBOOK_FACTORY,
                 topics: vec![SIMPLE_SWAP_DEPLOYED_TOPIC],
@@ -673,6 +674,7 @@ mod tests {
         let receipt = crate::tx::TxReceipt {
             tx_hash: [0u8; 32],
             block_number: 1,
+            status: crate::tx::TxStatus::Success,
             logs: vec![crate::tx::EventLog {
                 address: [0u8; 20],
                 topics: vec![[0xff; 32]],
@@ -704,6 +706,7 @@ mod tests {
         let receipt = |logs| crate::tx::TxReceipt {
             tx_hash: [0u8; 32],
             block_number: 1,
+            status: crate::tx::TxStatus::Success,
             logs,
         };
         let f = &GNOSIS_CHEQUEBOOK_FACTORY;
