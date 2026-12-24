@@ -1971,28 +1971,6 @@ pub async fn settlement_fund_deposit(
     }
 }
 
-#[cfg(test)]
-mod dilute_floor_tests {
-    use super::*;
-
-    /// The margin binds exactly at its boundary: the balance less
-    /// twelve blocks of payout, halved per level, must reach the floor
-    /// plus its headroom.
-    #[test]
-    fn dilute_floor_check_keeps_a_payout_and_price_margin() {
-        let (floor, price) = (256_000u128, 1_000u128);
-        let need = (floor + floor / DILUTE_FLOOR_HEADROOM) * 4 + price * DILUTE_MARGIN_BLOCKS;
-        assert!(dilute_clears_floor(need, 2, floor, price));
-        assert!(!dilute_clears_floor(need - 1, 2, floor, price));
-        // Clearing the bare floor at the read's block is not enough.
-        assert!(diluted_balance(floor * 4, 2) >= floor);
-        assert!(!dilute_clears_floor(floor * 4, 2, floor, price));
-        // No underflow or overflow at the extremes.
-        assert!(!dilute_clears_floor(0, 1, floor, u128::MAX));
-        assert!(!dilute_clears_floor(u128::MAX, 255, floor, price));
-    }
-}
-
 /// `POST /v0/storage/connect` body.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -2247,4 +2225,26 @@ pub async fn storage_connect(
         "relay": relay,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod dilute_floor_tests {
+    use super::*;
+
+    /// The margin binds exactly at its boundary: the balance less
+    /// twelve blocks of payout, halved per level, must reach the floor
+    /// plus its headroom.
+    #[test]
+    fn dilute_floor_check_keeps_a_payout_and_price_margin() {
+        let (floor, price) = (256_000u128, 1_000u128);
+        let need = (floor + floor / DILUTE_FLOOR_HEADROOM) * 4 + price * DILUTE_MARGIN_BLOCKS;
+        assert!(dilute_clears_floor(need, 2, floor, price));
+        assert!(!dilute_clears_floor(need - 1, 2, floor, price));
+        // Clearing the bare floor at the read's block is not enough.
+        assert!(diluted_balance(floor * 4, 2) >= floor);
+        assert!(!dilute_clears_floor(floor * 4, 2, floor, price));
+        // No underflow or overflow at the extremes.
+        assert!(!dilute_clears_floor(0, 1, floor, u128::MAX));
+        assert!(!dilute_clears_floor(u128::MAX, 255, floor, price));
+    }
 }
