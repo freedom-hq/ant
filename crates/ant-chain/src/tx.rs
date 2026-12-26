@@ -1167,6 +1167,10 @@ impl Wallet {
     /// releases the lock with an error; a host transport's `serve` is
     /// bounded by the host.
     ///
+    /// The nonce is the RPC's pending count, or the one after the last
+    /// transaction mined here when the count is behind it
+    /// ([`UsedNonces`], issue #375).
+    ///
     /// Once the signed transaction has been handed to the RPC, the only
     /// outcomes are its receipt or an error that doesn't say "not sent":
     /// a send that got no usable answer (timed out, dropped, unreadable)
@@ -1185,10 +1189,19 @@ impl Wallet {
         value: U256,
     ) -> Result<TxReceipt, TxError> {
         let lock = sender_lock(&self.address);
-        let _one_at_a_time = lock.lock().await;
-        let nonce = client
+        let mut used_nonces = lock.lock().await;
+        let counted = client
             .eth_get_transaction_count_pending(&self.address)
             .await?;
+        let nonce = used_nonces.next(self.chain_id, counted);
+        if nonce != counted {
+            tracing::info!(
+                target: "ant_chain::tx",
+                counted,
+                nonce,
+                "the RPC's transaction count is behind the last transaction mined; counting on",
+            );
+        }
         let tx = LegacyTx {
             nonce,
             gas_price_wei: self.default_gas_price_wei,
@@ -1230,23 +1243,27 @@ impl Wallet {
             ),
             Err(e) => return Err(e.into()),
         }
-        client
-            .wait_for_receipt(&tx_hash, self.default_wait)
-            .await
-            .map_err(|e| match e {
-                // Only the sender knows the limit the receipt's
-                // `gasUsed` is measured against (issue #85).
-                TxError::Reverted {
-                    receipt_status,
-                    gas_used,
-                    ..
-                } => TxError::Reverted {
-                    receipt_status,
-                    gas_used,
-                    gas_limit: Some(gas_limit),
-                },
-                e => e,
-            })
+        let outcome = client.wait_for_receipt(&tx_hash, self.default_wait).await;
+        // Only a receipt says the nonce is used, a reverted one's too.
+        // After a `Timeout` it may never be, and counting past it would
+        // hold up every later transaction.
+        if matches!(outcome, Ok(_) | Err(TxError::Reverted { .. })) {
+            used_nonces.mark_used(self.chain_id, nonce);
+        }
+        outcome.map_err(|e| match e {
+            // Only the sender knows the limit the receipt's
+            // `gasUsed` is measured against (issue #85).
+            TxError::Reverted {
+                receipt_status,
+                gas_used,
+                ..
+            } => TxError::Reverted {
+                receipt_status,
+                gas_used,
+                gas_limit: Some(gas_limit),
+            },
+            e => e,
+        })
     }
 
     /// Ensure the `BzzSwapHelper` is deployed and return its (constant,
@@ -1346,8 +1363,9 @@ fn send_may_have_landed(e: &RpcError) -> bool {
 /// independent paths (gateway routes, after-buy settlement, the C API),
 /// so the lock is process-wide and keyed by address rather than held by
 /// one `Wallet` value. Waiting for the receipt, not just the broadcast,
-/// also keeps a load-balanced RPC whose nodes disagree about the pending
-/// count from handing out a nonce twice.
+/// also makes it rare that a load-balanced RPC whose nodes disagree
+/// about the pending count hands out a nonce twice. [`UsedNonces`], which
+/// the lock guards, catches a count that is behind that receipt.
 ///
 /// It is the innermost of the node wallet's locks (after the gateway's
 /// `WriteGate` and the embedder's `WalletTxLock`, which guard whole
@@ -1355,11 +1373,11 @@ fn send_may_have_landed(e: &RpcError) -> bool {
 /// while it's held, so it can't deadlock with them. It also covers a
 /// send that shares no `WalletTxLock`.
 #[cfg(feature = "chain-rpc")]
-fn sender_lock(address: &[u8; 20]) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+fn sender_lock(address: &[u8; 20]) -> std::sync::Arc<tokio::sync::Mutex<UsedNonces>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-    type Locks = Mutex<HashMap<[u8; 20], Arc<tokio::sync::Mutex<()>>>>;
+    type Locks = Mutex<HashMap<[u8; 20], Arc<tokio::sync::Mutex<UsedNonces>>>>;
     static LOCKS: OnceLock<Locks> = OnceLock::new();
     LOCKS
         .get_or_init(Locks::default)
@@ -1368,6 +1386,46 @@ fn sender_lock(address: &[u8; 20]) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .entry(*address)
         .or_default()
         .clone()
+}
+
+/// How long [`UsedNonces`] overrules the RPC's count: long enough for a
+/// server that is behind to catch up, and short enough not to skip for
+/// long a nonce that is free again, after a reorg that lost the
+/// transaction or a reset dev chain. A transaction sent in the meantime
+/// isn't mined before that nonce is used again.
+#[cfg(feature = "chain-rpc")]
+const USED_NONCE_LIFETIME: Duration = Duration::from_mins(2);
+
+/// The last nonce of one key that was used, per chain ID, and when its
+/// receipt came.
+///
+/// Behind one RPC URL the receipt can come from a server that has the
+/// block and the pending count right after it from one that hasn't: that
+/// count still names the nonce just used. A transaction signed with it is
+/// refused (`nonce too low`), or taken without an error and never mined,
+/// and a purchase stops between its `approve` and its `createBatch`
+/// (issue #375). It knows only what this process sent and saw mined: not
+/// what another program sent with the key, nor a transaction whose
+/// receipt never came.
+#[cfg(feature = "chain-rpc")]
+#[derive(Default)]
+struct UsedNonces(std::collections::HashMap<u64, (u64, Instant)>);
+
+#[cfg(feature = "chain-rpc")]
+impl UsedNonces {
+    /// The nonce to sign with when the RPC counts `counted`.
+    fn next(&self, chain_id: u64, counted: u64) -> u64 {
+        match self.0.get(&chain_id) {
+            Some((used, at)) if at.elapsed() < USED_NONCE_LIFETIME => {
+                counted.max(used.saturating_add(1))
+            }
+            _ => counted,
+        }
+    }
+
+    fn mark_used(&mut self, chain_id: u64, nonce: u64) {
+        self.0.insert(chain_id, (nonce, Instant::now()));
+    }
 }
 
 #[cfg(any(feature = "chain-rpc", test))]
@@ -1675,6 +1733,146 @@ mod tests {
             ["nonce 0", "send", "mined", "nonce 1", "send", "mined"],
             "the second transaction must read its nonce after the first is mined",
         );
+    }
+}
+
+/// A pending count that is behind the last transaction mined (issue #375).
+#[cfg(all(test, feature = "chain-rpc"))]
+mod used_nonce_tests {
+    use super::*;
+    use crate::ChainTransport;
+    use std::sync::{Arc, Mutex};
+
+    /// What becomes of the first transaction with a nonce. A later one
+    /// with the same nonce is taken without an error and never mined.
+    #[derive(Clone, Copy)]
+    enum Fate {
+        Mined,
+        Reverted,
+        Lost,
+    }
+
+    /// A chain whose count is always one transaction behind.
+    struct Chain {
+        fate: Fate,
+        nonces: Mutex<Vec<u64>>,
+        mined: Mutex<Vec<String>>,
+    }
+
+    impl ChainTransport for Chain {
+        fn serve(&self, request_json: &str) -> Option<String> {
+            let req: serde_json::Value = serde_json::from_str(request_json).unwrap();
+            let mut mined = self.mined.lock().unwrap();
+            let result = match req["method"].as_str().unwrap() {
+                "eth_getTransactionCount" => json!(format!("0x{:x}", mined.len().max(1) - 1)),
+                "eth_sendRawTransaction" => {
+                    let raw = hex::decode(&req["params"][0].as_str().unwrap()[2..]).unwrap();
+                    let nonce = rlp::Rlp::new(&raw).val_at(0).unwrap();
+                    let hash = format!("0x{}", hex::encode(ant_crypto::keccak256(&raw)));
+                    let mut nonces = self.nonces.lock().unwrap();
+                    if !nonces.contains(&nonce) && !matches!(self.fate, Fate::Lost) {
+                        mined.push(hash.clone());
+                    }
+                    nonces.push(nonce);
+                    json!(hash)
+                }
+                "eth_getTransactionReceipt" => {
+                    let hash = req["params"][0].as_str().unwrap().to_string();
+                    let status = match self.fate {
+                        Fate::Reverted => "0x0",
+                        _ => "0x1",
+                    };
+                    if mined.contains(&hash) {
+                        json!({"transactionHash": hash, "status": status,
+                            "blockNumber": "0x1", "logs": []})
+                    } else {
+                        serde_json::Value::Null
+                    }
+                }
+                other => panic!("unscripted method {other}"),
+            };
+            Some(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}).to_string())
+        }
+    }
+
+    /// Two transactions one after the other: their results, and the
+    /// nonces they went out with. `secret` is a key no other test in this
+    /// crate sends from: what was used is remembered per key,
+    /// process-wide.
+    async fn send_two(
+        fate: Fate,
+        secret: u8,
+        chain_id: u64,
+    ) -> ([Result<TxReceipt, TxError>; 2], Vec<u64>) {
+        let chain = Arc::new(Chain {
+            fate,
+            nonces: Mutex::default(),
+            mined: Mutex::default(),
+        });
+        // An unroutable URL: a fall-through would fail loudly.
+        let client = ChainClient::new("http://127.0.0.1:1").with_transport(Some(chain.clone()));
+        let wallet = Wallet::new([secret; 32], chain_id)
+            .unwrap()
+            .wait_for(Duration::from_secs(1));
+        let results = [
+            wallet
+                .approve_bzz(&client, &[1u8; 20], &[2u8; 20], U256::one())
+                .await,
+            wallet
+                .erc20_transfer(&client, &[1u8; 20], &[3u8; 20], U256::one())
+                .await,
+        ];
+        let nonces = chain.nonces.lock().unwrap().clone();
+        (results, nonces)
+    }
+
+    #[tokio::test]
+    async fn a_count_behind_a_mined_transaction_is_not_reused() {
+        let ([first, second], nonces) = send_two(Fate::Mined, 0xa1, GNOSIS_CHAIN_ID).await;
+        assert_eq!(nonces, [0, 1]);
+        first.unwrap();
+        second.unwrap();
+
+        let (_, nonces) = send_two(Fate::Mined, 0xa1, 1).await;
+        assert_eq!(nonces, [0, 1], "the key starts over on another chain");
+    }
+
+    /// A reverted transaction has used its nonce, too.
+    #[tokio::test]
+    async fn a_count_behind_a_reverted_transaction_is_not_reused() {
+        let ([first, second], nonces) = send_two(Fate::Reverted, 0xa2, GNOSIS_CHAIN_ID).await;
+        assert_eq!(nonces, [0, 1]);
+        assert!(matches!(first, Err(TxError::Reverted { .. })), "{first:?}");
+        assert!(
+            matches!(second, Err(TxError::Reverted { .. })),
+            "{second:?}"
+        );
+    }
+
+    /// Nobody knows whether a transaction without a receipt will be
+    /// mined. Counting past it would leave a gap nothing after it gets
+    /// over, so the RPC's count stands.
+    #[tokio::test]
+    async fn a_transaction_without_a_receipt_leaves_the_count_alone() {
+        let ([first, second], nonces) = send_two(Fate::Lost, 0xa3, GNOSIS_CHAIN_ID).await;
+        assert_eq!(nonces, [0, 0]);
+        assert!(matches!(first, Err(TxError::Timeout { .. })), "{first:?}");
+        assert!(matches!(second, Err(TxError::Timeout { .. })), "{second:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_used_nonce_counts_for_its_chain_and_for_a_while() {
+        let mut used = UsedNonces::default();
+        assert_eq!(used.next(100, 4), 4);
+        used.mark_used(100, 4);
+        assert_eq!(used.next(100, 4), 5, "the server is behind");
+        assert_eq!(used.next(100, 5), 5, "it has caught up");
+        assert_eq!(used.next(100, 9), 9, "someone else sent with the key");
+        assert_eq!(used.next(1, 4), 4, "another chain");
+        tokio::time::advance(Duration::from_secs(119)).await;
+        assert_eq!(used.next(100, 4), 5, "a server may take that long");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(used.next(100, 4), 4, "the nonce must be free again");
     }
 }
 
